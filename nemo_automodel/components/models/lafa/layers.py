@@ -1,0 +1,262 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Provenance: the time embedder, the adaLN modulation and the modulated decoder layer are adapted from large-flow-lms
+# (https://github.com/pyther-hub/large-flow-lms) at tag ref-baseline, commit
+# 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
+#   src/lafa/layers.py (TimestepEmbedder lines 10-57, DiTAdaLN lines 60-102, DiTAdaLN.patch_layer lines 104-182)
+
+"""Time conditioning for Lafa: the time embedder, the adaLN modulation and the modulated decoder layer.
+
+Lafa conditions every decoder layer on a per-position flow time. ``LafaTimestepEmbedder`` turns the times into
+vectors, ``LafaAdaLN`` turns those vectors into a scale, an optional shift and a gate for each of the layer's two
+residual branches, and ``LafaDecoderLayer`` applies them around a Qwen2 decoder layer's attention and MLP. With zero
+scales and shifts and unit gates the layer computes exactly what the plain Qwen2 layer computes.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import NamedTuple
+
+import torch
+import torch.nn as nn
+from transformers import Qwen2Config
+from transformers.cache_utils import Cache
+from transformers.processing_utils import Unpack
+from transformers.utils import TransformersKwargs
+
+from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module, initialize_rms_norm_module
+from nemo_automodel.components.models.hunyuan_image3.layers import timestep_embedding
+from nemo_automodel.components.models.qwen2.model import Qwen2Attention, Qwen2SeparateMLP
+
+# Lafa times lie in [0, 1]; the sinusoid sees them scaled to [0, 1000].
+_TIME_SCALE = 1000.0
+_MLP_INIT_STD = 0.02
+
+
+class LafaTimestepEmbedder(nn.Module):
+    """Embed flow times with sinusoidal features followed by a SiLU MLP.
+
+    The submodule names (``mlp.0``, ``mlp.2``) match the original checkpoint keys under ``time_embed``.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        backend: BackendConfig,
+        *,
+        frequency_embedding_size: int = 256,
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
+        """Build the embedder.
+
+        Args:
+            hidden_size: Width of the embedding, the backbone's hidden size.
+            backend: Selects the linear kernel through ``backend.linear``.
+            frequency_embedding_size: Number of sinusoidal features.
+            dtype: Parameter dtype.
+        """
+        super().__init__()
+        self.frequency_embedding_size = frequency_embedding_size
+        first = initialize_linear_module(backend.linear, frequency_embedding_size, hidden_size, bias=True, dtype=dtype)
+        second = initialize_linear_module(backend.linear, hidden_size, hidden_size, bias=True, dtype=dtype)
+        self.mlp = nn.Sequential(first, nn.SiLU(), second)
+        self.reset_parameters()
+
+    @torch.no_grad()
+    def reset_parameters(self) -> None:
+        """Initialise as the original: weights from N(0, 0.02), biases at ``nn.Linear``'s default U(±1/√fan_in)."""
+        for linear in (self.mlp[0], self.mlp[2]):
+            nn.init.normal_(linear.weight, std=_MLP_INIT_STD)
+            bound = 1 / math.sqrt(linear.weight.shape[1])
+            nn.init.uniform_(linear.bias, -bound, bound)
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        """Embed times.
+
+        Args:
+            t: Times in [0, 1], any shape ``[...]``, typically ``[B, S]``.
+
+        Returns:
+            Embeddings ``[..., hidden_size]`` in the parameter dtype.
+        """
+        features = timestep_embedding(t.float().reshape(-1) * _TIME_SCALE, self.frequency_embedding_size)
+        features = features.view(*t.shape, self.frequency_embedding_size)
+        return self.mlp(features.to(next(self.mlp.parameters()).dtype))
+
+
+class LafaModulation(NamedTuple):
+    """Per-position modulation for one decoder layer; each tensor broadcasts against ``[B, S, H]``.
+
+    The shifts are ``None`` when the adaLN has no shift outputs.
+    """
+
+    attn_scale: torch.Tensor
+    attn_shift: torch.Tensor | None
+    attn_gate: torch.Tensor
+    mlp_scale: torch.Tensor
+    mlp_shift: torch.Tensor | None
+    mlp_gate: torch.Tensor
+
+
+class LafaAdaLN(nn.Module):
+    """Map a time embedding to the scales, shifts and gates of one decoder layer.
+
+    The submodule names (``adaLN_modulation.1``) match the original checkpoint keys under ``adaln_layers.<i>``.
+    The projection's output is split, in order, into (attn scale, attn gate, mlp scale, mlp gate) without shifts, or
+    (attn scale, attn shift, attn gate, mlp scale, mlp shift, mlp gate) with them.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        backend: BackendConfig,
+        *,
+        no_shift: bool,
+        init_scale: float,
+        gate_init: float,
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
+        """Build the modulation projection.
+
+        Args:
+            hidden_size: The backbone's hidden size.
+            backend: Selects the linear kernel through ``backend.linear``.
+            no_shift: Produce no shifts, only scales and gates.
+            init_scale: Standard deviation of the initial projection weight; 0 or below gives zero weights.
+            gate_init: Initial value of the gate biases. With ``init_scale=0`` and ``gate_init=1`` the modulated layer
+                starts as the plain layer.
+            dtype: Parameter dtype.
+        """
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.no_shift = no_shift
+        self.init_scale = init_scale
+        self.gate_init = gate_init
+        num_chunks = 4 if no_shift else 6
+        projection = initialize_linear_module(
+            backend.linear, hidden_size, num_chunks * hidden_size, bias=True, dtype=dtype
+        )
+        self.adaLN_modulation = nn.Sequential(nn.SiLU(), projection)
+        self.reset_parameters()
+
+    @torch.no_grad()
+    def reset_parameters(self) -> None:
+        """Initialise as the original: weights from N(0, ``init_scale``) or zero, biases zero but the gates."""
+        projection = self.adaLN_modulation[1]
+        if self.init_scale > 0:
+            nn.init.normal_(projection.weight, std=self.init_scale)
+        else:
+            nn.init.zeros_(projection.weight)
+        nn.init.zeros_(projection.bias)
+        gate_chunks = (1, 3) if self.no_shift else (2, 5)
+        for chunk in gate_chunks:
+            projection.bias[chunk * self.hidden_size : (chunk + 1) * self.hidden_size].fill_(self.gate_init)
+
+    def forward(self, condition: torch.Tensor) -> LafaModulation:
+        """Compute one layer's modulation.
+
+        Args:
+            condition: Time embedding ``[..., hidden_size]``, typically ``[B, S, hidden_size]``.
+
+        Returns:
+            The modulation, each tensor shaped like ``condition``.
+        """
+        chunks = self.adaLN_modulation(condition).chunk(4 if self.no_shift else 6, dim=-1)
+        if self.no_shift:
+            attn_scale, attn_gate, mlp_scale, mlp_gate = chunks
+            return LafaModulation(attn_scale, None, attn_gate, mlp_scale, None, mlp_gate)
+        attn_scale, attn_shift, attn_gate, mlp_scale, mlp_shift, mlp_gate = chunks
+        return LafaModulation(attn_scale, attn_shift, attn_gate, mlp_scale, mlp_shift, mlp_gate)
+
+
+def _modulate(normed: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor | None) -> torch.Tensor:
+    modulated = normed * (1 + scale)
+    return modulated if shift is None else modulated + shift
+
+
+class LafaDecoderLayer(nn.Module):
+    """A Qwen2 decoder layer whose two residual branches are modulated by a ``LafaModulation``.
+
+    The parameters and their names are those of the NeMo ``Qwen2DecoderLayer``, so backbone weights load unchanged.
+    The adaLN that produces the modulation is not part of the layer.
+    """
+
+    def __init__(self, config: Qwen2Config, layer_idx: int, backend: BackendConfig) -> None:
+        """Build the layer.
+
+        Args:
+            config: The backbone configuration.
+            layer_idx: Index of this layer in the backbone.
+            backend: Selects the attention, RMSNorm and RoPE kernels, as for ``Qwen2DecoderLayer``.
+        """
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.self_attn = Qwen2Attention(config=config, layer_idx=layer_idx, backend=backend)
+        self.mlp = Qwen2SeparateMLP(config=config)
+        self.input_layernorm = initialize_rms_norm_module(
+            backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, device=None
+        )
+        self.post_attention_layernorm = initialize_rms_norm_module(
+            backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, device=None
+        )
+        self.attention_type = config.layer_types[layer_idx]
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        modulation: LafaModulation,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Cache | None = None,
+        use_cache: bool | None = False,
+        cache_position: torch.LongTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        """Run the modulated layer.
+
+        Args:
+            hidden_states: Input ``[B, S, H]``.
+            modulation: Scales, shifts and gates, each broadcastable to ``[B, S, H]``.
+            position_embeddings: RoPE tensors ``(cos, sin)``, as for ``Qwen2DecoderLayer``.
+            attention_mask: Attention mask passed to the attention kernel.
+            position_ids: Position ids ``[B, S]``.
+            past_key_values: Optional KV cache.
+            use_cache: Whether to update the KV cache.
+            cache_position: Optional cache positions ``[S]``.
+            **kwargs: Further attention arguments.
+
+        Returns:
+            Output ``[B, S, H]``.
+        """
+        residual = hidden_states
+        attn_input = _modulate(self.input_layernorm(hidden_states), modulation.attn_scale, modulation.attn_shift)
+        attn_output, _ = self.self_attn(
+            hidden_states=attn_input,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        hidden_states = residual + modulation.attn_gate * attn_output
+
+        residual = hidden_states
+        mlp_input = _modulate(self.post_attention_layernorm(hidden_states), modulation.mlp_scale, modulation.mlp_shift)
+        return residual + modulation.mlp_gate * self.mlp(mlp_input)
