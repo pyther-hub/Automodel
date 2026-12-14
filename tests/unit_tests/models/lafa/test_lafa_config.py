@@ -20,6 +20,10 @@
 # src/lafa/attention.py (the block_causal and noisy_causal variants, lines 33 and 63); the logit_shift and
 # self-conditioning modes follow src/lafa/flow_model.py (lines 197-220, 683, 906-917, 1291) and scripts/export_hf.py
 # (lines 51-56). The flow-setting defaults are FlowModelWrapper's keyword defaults, src/lafa/flow_model.py lines 26-57.
+# fixtures/released/<name>/config.json are the released checkpoints' config.json files, copied unchanged from the
+# Hugging Face Hub (Apache License 2.0): lafa-hf/lafa-0.5B at revision fc596d815eb9a7ed12c9908a99acb818248d85b0,
+# lafa-hf/lafa-7B at 881387f10243ff659b2b1b6765300e2287ed94f1 and lafa-hf/lafa-8B at
+# d45cd7e9950cd9ae910f034283aa3c4d60ba322c.
 
 """LafaConfig resolution from a checkpoint-style ``config.json``, and the settings it rejects."""
 
@@ -27,10 +31,12 @@ import copy
 import dataclasses
 import json
 import math
+from pathlib import Path
 
 import pytest
+import torch
 from huggingface_hub.errors import StrictDataclassClassValidationError, StrictDataclassFieldValidationError
-from transformers import Qwen2Config, Qwen3Config
+from transformers import PreTrainedConfig, Qwen2Config, Qwen3Config
 
 from nemo_automodel._transformers.model_init import get_hf_config
 from nemo_automodel.components.models.lafa.config import LafaConfig, LafaFlowSettings
@@ -100,6 +106,15 @@ CHECKPOINT = {
 }
 
 
+RELEASED = Path(__file__).with_name("fixtures") / "released"
+# name: (backbone config class, layers, shared adaLN, noise_sigma)
+RELEASED_CHECKPOINTS: dict[str, tuple[type[PreTrainedConfig], int, bool, float]] = {
+    "lafa-0.5B": (Qwen2Config, 24, False, 0.0152587890625),
+    "lafa-7B": (Qwen2Config, 28, True, 0.01361083984375),
+    "lafa-8B": (Qwen3Config, 36, True, 0.0220947265625),
+}
+
+
 def _checkpoint(tmp_path, config):
     (tmp_path / "config.json").write_text(json.dumps(config))
     return str(tmp_path)
@@ -134,6 +149,51 @@ def test_saved_config_reloads_with_the_same_settings(tmp_path):
     assert reloaded.backbone_config.to_dict() == config.backbone_config.to_dict()
     assert reloaded.flow_config == config.flow_config
     assert reloaded.noise_sigma == config.noise_sigma
+
+
+@pytest.mark.parametrize("name", list(RELEASED_CHECKPOINTS))
+def test_released_config_resolves_without_remote_code(name):
+    backbone_class, num_layers, shared_adaln, noise_sigma = RELEASED_CHECKPOINTS[name]
+    raw = json.loads((RELEASED / name / "config.json").read_text())
+
+    config = get_hf_config(str(RELEASED / name), "eager")
+
+    assert "auto_map" in raw  # the released file names remote code; it must not be needed
+    assert type(config) is LafaConfig
+    assert type(config.backbone_config) is backbone_class
+    assert config.backbone_config.num_hidden_layers == num_layers
+    settings = config.flow_settings
+    assert settings.adaln_share_layers is shared_adaln
+    assert (settings.bd_size, settings.time_warp_num_bins, settings.time_warp_per_position) == (4, 200, True)
+    assert (settings.enable_self_cond, settings.sc_mode, settings.two_time) == (True, "residual", False)
+    assert config.flow_config == raw["flow_config"]
+    assert config.noise_sigma == noise_sigma
+    assert config.tie_word_embeddings is False and config.backbone_config.tie_word_embeddings is False
+    assert config.dtype == torch.bfloat16
+
+
+def test_released_8b_backbone_keeps_head_dim_and_attention_bias():
+    backbone = get_hf_config(str(RELEASED / "lafa-8B"), "eager").backbone_config
+
+    assert isinstance(backbone, Qwen3Config)
+    assert (backbone.head_dim, backbone.attention_bias) == (128, False)
+    assert (backbone.hidden_size, backbone.num_attention_heads, backbone.num_key_value_heads) == (4096, 32, 8)
+
+
+@pytest.mark.parametrize("name", list(RELEASED_CHECKPOINTS))
+def test_released_config_round_trips(name, tmp_path):
+    config = get_hf_config(str(RELEASED / name), "eager")
+    config.save_pretrained(tmp_path)
+    reloaded = get_hf_config(str(tmp_path), "eager")
+
+    assert type(reloaded) is LafaConfig and type(reloaded.backbone_config) is type(config.backbone_config)
+    assert reloaded.backbone_config.to_dict() == config.backbone_config.to_dict()
+    assert reloaded.flow_config == config.flow_config
+    assert (reloaded.noise_sigma, reloaded.provenance, reloaded.weight_variant) == (
+        config.noise_sigma,
+        config.provenance,
+        config.weight_variant,
+    )
 
 
 def test_qwen3_backbone_is_accepted():
