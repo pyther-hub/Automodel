@@ -17,5 +17,6 @@
 # files it adapts.
 
 from nemo_automodel.components.models.lafa.config import LafaConfig
+from nemo_automodel.components.models.lafa.model import LafaForCausalLM
 
-__all__ = ["LafaConfig"]
+__all__ = ["LafaConfig", "LafaForCausalLM"]
