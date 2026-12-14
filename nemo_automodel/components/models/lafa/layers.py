@@ -15,19 +15,22 @@
 # Provenance: the time embedder, the adaLN modulation and the modulated decoder layer are adapted from large-flow-lms
 # (https://github.com/pyther-hub/large-flow-lms) at tag ref-baseline, commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
-#   src/lafa/layers.py (TimestepEmbedder lines 10-57, DiTAdaLN lines 60-102, DiTAdaLN.patch_layer lines 104-182)
+#   src/lafa/layers.py (TimestepEmbedder lines 10-57, DiTAdaLN lines 60-102, DiTAdaLN.patch_layer lines 104-182, which
+#     patches Qwen2 and Qwen3 decoder layers alike)
 
 """Time conditioning for Lafa: the time embedder, the adaLN modulation and the modulated decoder layer.
 
 Lafa conditions every decoder layer on a per-position flow time. ``LafaTimestepEmbedder`` turns the times into
 vectors, ``LafaAdaLN`` turns those vectors into a scale, an optional shift and a gate for each of the layer's two
-residual branches, and ``LafaDecoderLayer`` applies them around a Qwen2 decoder layer's attention and MLP. With zero
-scales and shifts and unit gates the layer computes exactly what the plain Qwen2 layer computes.
+residual branches, and ``LafaDecoderLayer`` (Qwen2) and ``LafaQwen3DecoderLayer`` (Qwen3) apply them around the
+decoder layer's attention and MLP. With zero scales and shifts and unit gates each layer computes exactly what the
+plain layer computes.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import NamedTuple
 
 import torch
@@ -40,6 +43,7 @@ from transformers.utils import TransformersKwargs
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module, initialize_rms_norm_module
 from nemo_automodel.components.models.hunyuan_image3.layers import timestep_embedding
 from nemo_automodel.components.models.qwen2.model import Qwen2Attention, Qwen2SeparateMLP
+from nemo_automodel.components.models.qwen3.model import Qwen3DecoderLayer
 
 # Lafa times lie in [0, 1]; the sinusoid sees them scaled to [0, 1000].
 _TIME_SCALE = 1000.0
@@ -187,6 +191,46 @@ def _modulate(normed: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor | N
     return modulated if shift is None else modulated + shift
 
 
+def _modulated_layer_forward(
+    hidden_states: torch.Tensor,
+    modulation: LafaModulation,
+    *,
+    input_layernorm: nn.Module,
+    self_attn: nn.Module,
+    post_attention_layernorm: nn.Module,
+    mlp: nn.Module,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.LongTensor | None,
+    past_key_values: Cache | None,
+    use_cache: bool | None,
+    cache_position: torch.LongTensor | None,
+    attention_kwargs: Mapping[str, object],
+) -> torch.Tensor:
+    """Run a pre-norm decoder layer with modulated residual branches; shared by the Qwen2 and Qwen3 layers.
+
+    Each branch normalises, applies ``1 + scale`` and the shift, runs attention or the MLP, and adds the result times
+    the gate to the residual. ``attention_kwargs`` are the layer's further keyword arguments, passed to attention.
+    """
+    residual = hidden_states
+    attn_input = _modulate(input_layernorm(hidden_states), modulation.attn_scale, modulation.attn_shift)
+    attn_output, _ = self_attn(
+        hidden_states=attn_input,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        past_key_values=past_key_values,
+        use_cache=use_cache,
+        cache_position=cache_position,
+        position_embeddings=position_embeddings,
+        **attention_kwargs,
+    )
+    hidden_states = residual + modulation.attn_gate * attn_output
+
+    residual = hidden_states
+    mlp_input = _modulate(post_attention_layernorm(hidden_states), modulation.mlp_scale, modulation.mlp_shift)
+    return residual + modulation.mlp_gate * mlp(mlp_input)
+
+
 class LafaDecoderLayer(nn.Module):
     """A Qwen2 decoder layer whose two residual branches are modulated by a ``LafaModulation``.
 
@@ -243,20 +287,63 @@ class LafaDecoderLayer(nn.Module):
         Returns:
             Output ``[B, S, H]``.
         """
-        residual = hidden_states
-        attn_input = _modulate(self.input_layernorm(hidden_states), modulation.attn_scale, modulation.attn_shift)
-        attn_output, _ = self.self_attn(
-            hidden_states=attn_input,
+        return _modulated_layer_forward(
+            hidden_states,
+            modulation,
+            input_layernorm=self.input_layernorm,
+            self_attn=self.self_attn,
+            post_attention_layernorm=self.post_attention_layernorm,
+            mlp=self.mlp,
+            position_embeddings=position_embeddings,
             attention_mask=attention_mask,
             position_ids=position_ids,
             past_key_values=past_key_values,
             use_cache=use_cache,
             cache_position=cache_position,
-            position_embeddings=position_embeddings,
-            **kwargs,
+            attention_kwargs=kwargs,
         )
-        hidden_states = residual + modulation.attn_gate * attn_output
 
-        residual = hidden_states
-        mlp_input = _modulate(self.post_attention_layernorm(hidden_states), modulation.mlp_scale, modulation.mlp_shift)
-        return residual + modulation.mlp_gate * self.mlp(mlp_input)
+
+class LafaQwen3DecoderLayer(Qwen3DecoderLayer):
+    """A Qwen3 decoder layer whose two residual branches are modulated by a ``LafaModulation``.
+
+    The construction is NeMo's ``Qwen3DecoderLayer``: its attention (with ``q_norm``, ``k_norm`` and the
+    configuration's ``head_dim`` and ``attention_bias``), MLP and RMSNorms, so parameters and their names are Qwen3's
+    and backbone weights load unchanged; it is built as ``LafaQwen3DecoderLayer(config, layer_idx, backend)``. Only
+    ``forward`` differs. The adaLN that produces the modulation is not part
+    of the layer.
+    """
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        modulation: LafaModulation,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Cache | None = None,
+        use_cache: bool | None = False,
+        cache_position: torch.LongTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        """Run the modulated layer; the arguments are those of ``LafaDecoderLayer.forward``.
+
+        Returns:
+            Output ``[B, S, H]``.
+        """
+        return _modulated_layer_forward(
+            hidden_states,
+            modulation,
+            input_layernorm=self.input_layernorm,
+            self_attn=self.self_attn,
+            post_attention_layernorm=self.post_attention_layernorm,
+            mlp=self.mlp,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            attention_kwargs=kwargs,
+        )

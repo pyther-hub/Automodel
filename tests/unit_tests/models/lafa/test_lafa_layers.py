@@ -17,9 +17,9 @@
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen2. They were written by a
 # generator kept outside this repository (it imports the original code), with the settings, seeds and versions recorded
 # in reference.json. The checks mirror src/lafa/layers.py: TimestepEmbedder (lines 10-57), DiTAdaLN (lines 60-102)
-# and the patched layer forward (lines 162-180).
+# and the patched layer forward (lines 162-180), which the original applies to Qwen2 and Qwen3 layers alike.
 
-"""Lafa's time embedder, adaLN and modulated decoder layer against the original's numbers and the plain Qwen2 layer."""
+"""Lafa's time embedder, adaLN and modulated decoder layers against the original's numbers and the plain layers."""
 
 import json
 from pathlib import Path
@@ -27,12 +27,18 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from transformers import Qwen2Config
+from transformers import Qwen2Config, Qwen3Config
 
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.models.lafa.layers import LafaAdaLN, LafaDecoderLayer, LafaTimestepEmbedder
+from nemo_automodel.components.models.lafa.layers import (
+    LafaAdaLN,
+    LafaDecoderLayer,
+    LafaQwen3DecoderLayer,
+    LafaTimestepEmbedder,
+)
 from nemo_automodel.components.models.llama.rope_utils import Qwen2RotaryEmbedding
 from nemo_automodel.components.models.qwen2.model import Qwen2DecoderLayer
+from nemo_automodel.components.models.qwen3.model import Qwen3DecoderLayer
 
 FIXTURES = Path(__file__).with_name("fixtures")
 REFERENCE = np.load(FIXTURES / "reference.npz")
@@ -116,12 +122,27 @@ def test_gate_init_fills_only_the_gate_chunks(no_shift):
             torch.testing.assert_close(shift, zeros, atol=0, rtol=0)
 
 
+def _qwen3_backbone_config() -> Qwen3Config:
+    # head_dim 32 differs from hidden_size / num_attention_heads (16), as Qwen3 allows.
+    config = Qwen3Config(**METADATA["backbone_config"], head_dim=32, attention_bias=False)
+    config._attn_implementation = METADATA["attn_implementation"]
+    return config
+
+
 @pytest.mark.parametrize("no_shift", [True, False], ids=["no-shift", "with-shift"])
-def test_identity_adaln_layer_equals_qwen2_layer(no_shift):
+@pytest.mark.parametrize(
+    ("make_config", "plain_class", "lafa_class"),
+    [
+        (_backbone_config, Qwen2DecoderLayer, LafaDecoderLayer),
+        (_qwen3_backbone_config, Qwen3DecoderLayer, LafaQwen3DecoderLayer),
+    ],
+    ids=["qwen2", "qwen3"],
+)
+def test_identity_adaln_layer_equals_plain_layer(no_shift, make_config, plain_class, lafa_class):
     torch.manual_seed(0)
-    config = _backbone_config()
-    plain = Qwen2DecoderLayer(config, layer_idx=0, backend=BACKEND)
-    lafa = LafaDecoderLayer(config, layer_idx=0, backend=BACKEND)
+    config = make_config()
+    plain = plain_class(config, layer_idx=0, backend=BACKEND)
+    lafa = lafa_class(config, layer_idx=0, backend=BACKEND)
     lafa.load_state_dict(plain.state_dict(), strict=True)
     adaln = LafaAdaLN(HIDDEN, BACKEND, no_shift=no_shift, init_scale=0.0, gate_init=1.0)
 

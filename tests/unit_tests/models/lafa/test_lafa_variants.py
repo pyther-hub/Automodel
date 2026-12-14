@@ -1,0 +1,273 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Provenance: fixtures/reference_qwen3_shared.npz (with its .json metadata) holds one training forward of the original
+# FlowModelWrapper from large-flow-lms (https://github.com/pyther-hub/large-flow-lms) at tag ref-baseline, commit
+# 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen3 under the config/lafa_8b.json
+# flow settings (one adaLN shared by every layer, src/lafa/flow_model.py lines 168-195). It was written by a generator
+# kept outside this repository (it imports the original code), with the settings, seeds and versions recorded in the
+# .json file. fixtures/released/released_layouts.json lists every tensor name, shape and dtype of the released
+# checkpoints lafa-hf/lafa-0.5B, lafa-hf/lafa-7B and lafa-hf/lafa-8B (Apache License 2.0) at the revisions it records,
+# read from their safetensors headers only; fixtures/released/<name>/config.json are their config.json files.
+
+"""Lafa's shared adaLN and Qwen3 backbone, and the released checkpoints' tensor layouts, on tiny and meta models."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from nemo_automodel._transformers.model_init import get_hf_config
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.lafa.config import LafaConfig
+from nemo_automodel.components.models.lafa.layers import LafaDecoderLayer, LafaQwen3DecoderLayer
+from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
+
+FIXTURES = Path(__file__).with_name("fixtures")
+RELEASED = FIXTURES / "released"
+LAYOUTS = json.loads((RELEASED / "released_layouts.json").read_text())
+QWEN3_SHARED = np.load(FIXTURES / "reference_qwen3_shared.npz")
+QWEN3_SHARED_METADATA = json.loads((FIXTURES / "reference_qwen3_shared.json").read_text())
+BACKEND = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", rope="torch", rope_fusion=False)
+ATOL = 1e-5
+RELEASED_NAMES = ["lafa-0.5B", "lafa-7B", "lafa-8B"]
+DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32}
+TINY_LAYERS = 3
+TINY_HIDDEN = 64
+TINY_VOCAB = 256
+TINY_BACKBONE = {
+    "hidden_size": TINY_HIDDEN,
+    "intermediate_size": 128,
+    "num_hidden_layers": TINY_LAYERS,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "vocab_size": TINY_VOCAB,
+    "max_position_embeddings": 128,
+    "layer_types": ["full_attention"] * TINY_LAYERS,
+    "pad_token_id": 0,
+}
+# Qwen3 allows a head_dim other than hidden_size / num_attention_heads (16 here).
+TINY_HEAD_DIM = 32
+
+
+def _released_config(name: str) -> dict:
+    return json.loads((RELEASED / name / "config.json").read_text())
+
+
+def _tiny_config(name: str, *, dtype: torch.dtype, **flow_changes: object) -> LafaConfig:
+    """Shrink a released configuration: same backbone type, attention bias and flow settings, tiny sizes."""
+    released = _released_config(name)
+    backbone = {**released["backbone_config"], **TINY_BACKBONE}
+    if backbone["model_type"] == "qwen3":
+        backbone["head_dim"] = TINY_HEAD_DIM
+    return LafaConfig(
+        backbone_config=backbone,
+        flow_config={**released["flow_config"], **flow_changes},
+        noise_sigma=released["noise_sigma"],
+        dtype=dtype,
+    )
+
+
+def _expand(name: str, num_layers: int) -> dict[str, torch.dtype]:
+    """Expand the released ``{i}`` patterns for ``num_layers`` decoder layers: names and dtypes.
+
+    A shared adaLN stays one entry; a per-layer adaLN has one entry per layer, as the released checkpoints do.
+    """
+    layout = LAYOUTS[f"lafa-hf/{name}"]
+    assert layout["num_adaln"] in (1, layout["num_layers"])
+    counts = {
+        "backbone.model.layers.{i}.": num_layers,
+        "adaln_layers.{i}.": 1 if layout["num_adaln"] == 1 else num_layers,
+    }
+    expanded = {}
+    for pattern, (dtype, _) in layout["tensors"].items():
+        prefix = next((prefix for prefix in counts if pattern.startswith(prefix)), None)
+        indices = range(counts[prefix]) if prefix is not None else [None]
+        for index in indices:
+            expanded[pattern.format(i=index) if prefix is not None else pattern] = DTYPES[dtype]
+    return expanded
+
+
+def _batch(vocab_size: int, generator: torch.Generator) -> dict[str, torch.Tensor]:
+    """Two rows of 16 tokens; the first 4 and 3 tokens are prompt."""
+    input_ids = torch.randint(1, vocab_size, (2, 16), generator=generator)
+    labels = input_ids.clone()
+    labels[0, :4] = -100
+    labels[1, :3] = -100
+    return {"input_ids": input_ids, "labels": labels}
+
+
+def _perturb(model: LafaForCausalLM, generator: torch.Generator) -> None:
+    """Add noise to the zero-initialised adaLN and self-conditioning weights, so they change the output."""
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if name.startswith(("adaln_layers.", "sc_lin_")):
+                parameter.add_(torch.randn(parameter.shape, generator=generator) * 0.05)
+
+
+@pytest.mark.parametrize("name", ["lafa-7B", "lafa-8B"], ids=["qwen2", "qwen3"])
+def test_shared_adaln_equals_per_layer_adaln(name):
+    """A shared adaLN and per-layer adaLNs that all carry its weights give the same output; the shared one runs once."""
+    generator = torch.Generator().manual_seed(0)
+    torch.manual_seed(0)
+    shared = LafaForCausalLM(_tiny_config(name, dtype=torch.float32), BACKEND)
+    _perturb(shared, generator)
+    per_layer = LafaForCausalLM(_tiny_config(name, dtype=torch.float32, adaln_share_layers=False), BACKEND)
+    state = {key: value for key, value in shared.state_dict().items() if not key.startswith("adaln_layers.")}
+    for index in range(TINY_LAYERS):
+        for suffix in ("weight", "bias"):
+            state[f"adaln_layers.{index}.adaLN_modulation.1.{suffix}"] = shared.state_dict()[
+                f"adaln_layers.0.adaLN_modulation.1.{suffix}"
+            ]
+    per_layer.load_state_dict(state, strict=True)
+    calls = []
+    shared.adaln_layers[0].register_forward_hook(lambda module, args, output: calls.append(output))
+    batch = _batch(TINY_VOCAB, generator)
+    draws = {
+        "t": torch.rand(2, 4, generator=generator).repeat_interleave(4, dim=1),
+        "noise": torch.randn(2, 16, TINY_HIDDEN, generator=generator) * 0.05,
+    }
+
+    shared_output = shared(**batch, **draws, self_condition=True)
+    per_layer_output = per_layer(**batch, **draws, self_condition=True)
+
+    assert len(shared.adaln_layers) == 1 and len(per_layer.adaln_layers) == TINY_LAYERS
+    # One adaLN call serves every layer of both backbone passes (the self-conditioning pass and the main one).
+    assert len(calls) == 1
+    for field in ("loss", "logits", "flow_ce_loss", "ar_loss", "denoise_mse_loss"):
+        torch.testing.assert_close(
+            getattr(shared_output, field), getattr(per_layer_output, field), atol=0, rtol=0, msg=field
+        )
+
+
+@pytest.mark.parametrize("self_condition", [False, True], ids=["plain", "self-conditioned"])
+def test_qwen3_lafa_runs_forward_and_backward(self_condition):
+    torch.manual_seed(0)
+    model = LafaForCausalLM(_tiny_config("lafa-8B", dtype=torch.float32), BACKEND)
+    batch = _batch(TINY_VOCAB, torch.Generator().manual_seed(1))
+
+    output = model(**batch, self_condition=self_condition)
+    output.loss.backward()
+
+    layers = list(model.backbone.model.layers)
+    assert all(isinstance(layer, LafaQwen3DecoderLayer) for layer in layers)
+    first = layers[0]
+    assert isinstance(first, LafaQwen3DecoderLayer)
+    assert first.self_attn.head_dim == TINY_HEAD_DIM and first.self_attn.q_proj.bias is None
+    assert output.logits.shape == (2, 32, TINY_VOCAB)
+    assert all(torch.isfinite(loss) for loss in (output.loss, output.flow_ce_loss, output.ar_loss))
+    reached = ["self_attn.q_norm.weight", "self_attn.k_norm.weight", "adaln_layers.0.adaLN_modulation.1.weight"]
+    if self_condition:
+        reached += ["sc_lin_a.weight", "sc_lin_b.weight"]
+    for name, parameter in model.named_parameters():
+        if any(name.endswith(suffix) for suffix in reached):
+            assert parameter.grad is not None and parameter.grad.abs().sum() > 0, name
+            assert torch.isfinite(parameter.grad).all(), name
+
+
+@pytest.mark.parametrize("attn", ["eager", "sdpa"])
+def test_qwen3_shared_forward_matches_reference(attn):
+    metadata = QWEN3_SHARED_METADATA
+    config = LafaConfig(
+        backbone_config={"model_type": metadata["backbone_model_type"], **metadata["backbone_config"]},
+        flow_config=metadata["flow_settings"],
+        noise_sigma=metadata["noise_sigma"],
+        dtype=torch.float32,
+    )
+    config._attn_implementation = attn
+    model = LafaForCausalLM(config, BACKEND)
+    model.load_state_dict(
+        {
+            name.removeprefix("state."): torch.from_numpy(QWEN3_SHARED[name])
+            for name in QWEN3_SHARED.files
+            if name.startswith("state.")
+        },
+        strict=True,
+    )
+    input_ids = torch.from_numpy(QWEN3_SHARED["input_ids"])
+    block_size = metadata["flow_settings"]["bd_size"]
+
+    output: LafaOutput = model(
+        input_ids,
+        torch.from_numpy(QWEN3_SHARED["labels"]),
+        t=torch.from_numpy(QWEN3_SHARED["t"]).view(input_ids.shape[0], -1).repeat_interleave(block_size, dim=1),
+        noise=torch.from_numpy(QWEN3_SHARED["noise"]),
+    )
+
+    assert len(model.adaln_layers) == 1
+    torch.testing.assert_close(output.logits, torch.from_numpy(QWEN3_SHARED["logits"]), atol=ATOL, rtol=0.0)
+    torch.testing.assert_close(output.flow_ce_loss, torch.tensor(QWEN3_SHARED["loss_flow_ce"]), atol=ATOL, rtol=0.0)
+    assert output.ar_loss is not None and output.denoise_mse_loss is not None
+    torch.testing.assert_close(output.ar_loss, torch.tensor(QWEN3_SHARED["loss_ar"]), atol=ATOL, rtol=0.0)
+    torch.testing.assert_close(
+        output.denoise_mse_loss, torch.tensor(QWEN3_SHARED["loss_denoise_mse"]), atol=ATOL, rtol=0.0
+    )
+    torch.testing.assert_close(
+        output.loss, torch.tensor(metadata["loss_total"], dtype=torch.float32), atol=ATOL, rtol=0.0
+    )
+
+
+@pytest.mark.parametrize("name", RELEASED_NAMES)
+def test_released_layout_loads_into_matching_tiny_model(name, tmp_path):
+    """Weights named as in the released checkpoint load strictly, come back unchanged and run a forward."""
+    expected = _expand(name, TINY_LAYERS)
+    model = LafaForCausalLM(_tiny_config(name, dtype=torch.bfloat16), BACKEND)
+    own = model.state_dict()
+    assert sorted(own) == sorted(expected), f"missing {set(expected) - set(own)}, unexpected {set(own) - set(expected)}"
+    assert {key: value.dtype for key, value in own.items()} == expected
+    generator = torch.Generator().manual_seed(0)
+    weights = {key: torch.randn(own[key].shape, generator=generator).to(dtype) for key, dtype in expected.items()}
+    path = tmp_path / "model.safetensors"
+    save_file(weights, str(path))
+
+    loaded = LafaForCausalLM(_tiny_config(name, dtype=torch.bfloat16), BACKEND)
+    result = loaded.load_state_dict(load_file(str(path)), strict=True)
+
+    assert not result.missing_keys and not result.unexpected_keys
+    reloaded = loaded.state_dict()
+    for key, value in weights.items():
+        assert reloaded[key].dtype == value.dtype and torch.equal(reloaded[key], value), key
+    with torch.no_grad():
+        output = loaded(**_batch(TINY_VOCAB, generator))
+    assert torch.isfinite(output.logits.float()).all()
+
+
+@pytest.mark.parametrize("name", RELEASED_NAMES)
+def test_full_size_model_matches_released_layout(name):
+    """The released config builds, on the meta device, exactly the released checkpoint's names, shapes and dtypes."""
+    layout = LAYOUTS[f"lafa-hf/{name}"]
+    config = get_hf_config(str(RELEASED / name), "sdpa")
+    with torch.device("meta"):
+        model = LafaForCausalLM(config, BACKEND)
+
+    own = {key: (value.dtype, list(value.shape)) for key, value in model.state_dict().items()}
+    expected = {}
+    for pattern, (dtype, shape) in layout["tensors"].items():
+        if pattern.startswith("backbone.model.layers.{i}."):
+            count = layout["num_layers"]
+        elif pattern.startswith("adaln_layers.{i}."):
+            count = layout["num_adaln"]
+        else:
+            expected[pattern] = (DTYPES[dtype], shape)
+            continue
+        for index in range(count):
+            expected[pattern.format(i=index)] = (DTYPES[dtype], shape)
+
+    assert len(own) == layout["num_tensors"]
+    assert own == expected
+    layer_class = LafaQwen3DecoderLayer if name == "lafa-8B" else LafaDecoderLayer
+    assert all(type(layer) is layer_class for layer in model.backbone.model.layers)

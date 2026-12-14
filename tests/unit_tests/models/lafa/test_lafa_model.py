@@ -226,29 +226,14 @@ def test_tied_embeddings_are_rejected():
         LafaForCausalLM(config, BACKEND)
 
 
-@pytest.mark.parametrize(
-    ("config", "message"),
-    [
-        pytest.param(
-            lambda: LafaConfig(
-                backbone_config={"model_type": "qwen3", **METADATA["backbone_config"], "head_dim": 16},
-                flow_config=FLOW,
-                noise_sigma=METADATA["noise_sigma"],
-            ),
-            "Qwen3Config backbone",
-            id="qwen3",
-        ),
-        pytest.param(lambda: reference_config(adaln_share_layers=True), "adaln_share_layers", id="shared-adaln"),
-        pytest.param(lambda: reference_config(two_time=True), "two_time", id="two-time"),
-    ],
-)
-def test_unported_variants_are_rejected(config, message):
-    with pytest.raises(NotImplementedError, match=message):
-        LafaForCausalLM(config(), BACKEND)
+def test_two_time_is_rejected():
+    with pytest.raises(NotImplementedError, match="two_time"):
+        LafaForCausalLM(reference_config(two_time=True), BACKEND)
 
 
-def test_parallel_capabilities_and_fsdp_layers():
-    model = _model()
+@pytest.mark.parametrize("shared_adaln", [False, True], ids=["per-layer-adaln", "shared-adaln"])
+def test_parallel_capabilities_and_fsdp_layers(shared_adaln):
+    model = _model(adaln_share_layers=shared_adaln)
 
     # FSDP is the supported path; tensor, context, pipeline and expert parallelism are not.
     assert query_capabilities(LafaForCausalLM) == ModelCapabilities()
@@ -258,7 +243,7 @@ def test_parallel_capabilities_and_fsdp_layers():
     assert all(
         found is expected for found, expected in zip(layer_groups["language"], model.backbone.model.layers, strict=True)
     )
-    assert LafaForCausalLM._no_split_modules == ["LafaDecoderLayer", "LafaAdaLN"]
+    assert LafaForCausalLM._no_split_modules == ["LafaDecoderLayer", "LafaQwen3DecoderLayer", "LafaAdaLN"]
 
 
 def test_registry_resolves_lafa():

@@ -15,7 +15,8 @@
 # Provenance: the model and its training forward are adapted from large-flow-lms
 # (https://github.com/pyther-hub/large-flow-lms) at tag ref-baseline, commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
-#   src/lafa/flow_model.py (FlowModelWrapper: _setup_dit_adaln lines 168-195, the residual _setup_self_cond lines
+#   src/lafa/flow_model.py (FlowModelWrapper: _setup_dit_adaln lines 168-195, with the shared adaLN of
+#     _precompute_shared_adaln lines 295-304, the residual _setup_self_cond lines
 #     197-207, _sample_noise and _interpolate lines 248-253, _prepare_flow_input lines 601-667, _full_block_loss_mask
 #     lines 669-673, _answer_corruption_mask lines 676-678, _denoising_squared_error lines 680-684,
 #     _apply_training_self_condition and _apply_self_cond lines 868-917, _forward_backbone lines 919-955, and the
@@ -25,16 +26,18 @@
 #   src/lafa/base_wrapper.py (the backbone wrapper; its no-op _init_weights, lines 42-43, is replaced by Lafa's own
 #     initialisation)
 
-"""Lafa: a Qwen2 causal LM trained by block-wise flow matching in embedding space.
+"""Lafa: a Qwen2 or Qwen3 causal LM trained by block-wise flow matching in embedding space.
 
 A training forward packs the clean sequence and a noised copy of it, ``[clean L | noisy L]``, into one backbone pass.
-Every decoder layer is modulated by the flow time of each position through adaLN; the clean half is at time 1. The
+Every decoder layer is modulated by the flow time of each position through adaLN, one per layer or one shared by all
+layers; the clean half is at time 1. The
 forward returns three losses: next-token cross-entropy on the clean half (AR), cross-entropy of the noisy half against
 the clean tokens (flow CE), and the squared distance between the noisy half's expected embedding and the clean
 embedding (denoise MSE).
 
 Parameter names follow the original checkpoints (``backbone.model.*``, ``backbone.lm_head``, ``time_embed``,
-``adaln_layers.<i>``, ``sc_lin_a``, ``sc_lin_b``, ``_embed_init_norm``), so they load without a state-dict adapter.
+``adaln_layers.<i>``, ``sc_lin_a``, ``sc_lin_b``, ``_embed_init_norm``), so they load without a state-dict adapter. A
+shared adaLN is ``adaln_layers.0`` alone, as in the original.
 """
 
 from __future__ import annotations
@@ -45,7 +48,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import Qwen2Config
+from transformers import Qwen2Config, Qwen3Config
 from transformers.modeling_utils import PreTrainedModel
 
 from nemo_automodel.components.models.common import (
@@ -65,6 +68,7 @@ from nemo_automodel.components.models.lafa.layers import (
     LafaAdaLN,
     LafaDecoderLayer,
     LafaModulation,
+    LafaQwen3DecoderLayer,
     LafaTimestepEmbedder,
 )
 from nemo_automodel.components.models.llama.rope_utils import Qwen2RotaryEmbedding
@@ -76,13 +80,14 @@ _IGNORE_INDEX = -100
 
 
 class LafaModel(nn.Module):
-    """The decoder stack: token embedding, time-modulated Qwen2 decoder layers, final norm and RoPE.
+    """The decoder stack: token embedding, time-modulated decoder layers, final norm and RoPE.
 
-    The parameter names are Qwen2's, so a Qwen2 checkpoint's ``model.*`` weights load into it unchanged. The stack
-    does not compute the modulation; its caller passes one per layer.
+    The decoder layer follows the backbone's ``model_type``: ``LafaDecoderLayer`` for qwen2 (a ``Qwen2Config``),
+    ``LafaQwen3DecoderLayer`` for qwen3 (a ``Qwen3Config``). The parameter names are the backbone's, so its checkpoint's
+    ``model.*`` weights load unchanged. The stack does not compute the modulation; its caller passes one per layer.
     """
 
-    def __init__(self, config: Qwen2Config, backend: BackendConfig) -> None:
+    def __init__(self, config: Qwen2Config | Qwen3Config, backend: BackendConfig) -> None:
         """Build the stack.
 
         Args:
@@ -91,9 +96,12 @@ class LafaModel(nn.Module):
         """
         super().__init__()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
-        self.layers = nn.ModuleList(
-            [LafaDecoderLayer(config, layer_idx, backend) for layer_idx in range(config.num_hidden_layers)]
-        )
+        layers: list[LafaDecoderLayer | LafaQwen3DecoderLayer]
+        if isinstance(config, Qwen3Config):
+            layers = [LafaQwen3DecoderLayer(config, index, backend) for index in range(config.num_hidden_layers)]
+        else:
+            layers = [LafaDecoderLayer(config, index, backend) for index in range(config.num_hidden_layers)]
+        self.layers = nn.ModuleList(layers)
         self.norm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, device=None
         )
@@ -142,7 +150,9 @@ class LafaModel(nn.Module):
 class LafaBackbone(nn.Module):
     """The wrapped causal LM: the decoder stack and its untied LM head, as the original's ``backbone``."""
 
-    def __init__(self, config: Qwen2Config, backend: BackendConfig, *, logits_dtype: torch.dtype | None) -> None:
+    def __init__(
+        self, config: Qwen2Config | Qwen3Config, backend: BackendConfig, *, logits_dtype: torch.dtype | None
+    ) -> None:
         """Build the stack and the head.
 
         Args:
@@ -195,15 +205,15 @@ class LafaOutput:
 
 
 class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
-    """Lafa on a Qwen2 backbone with one adaLN per decoder layer (the 0.5B architecture).
+    """Lafa on a Qwen2 or Qwen3 backbone, with one adaLN per decoder layer or one shared by all of them.
 
-    ``forward`` is the training forward. Lafa on a Qwen3 backbone (8B), an adaLN shared by every layer (7B, 8B) and
-    two-time distilled students are not ported yet.
+    The released checkpoints cover the combinations: lafa-0.5B (Qwen2, per layer), lafa-7B (Qwen2, shared) and
+    lafa-8B (Qwen3, shared). ``forward`` is the training forward. Two-time distilled students are not ported yet.
     """
 
     config_class = LafaConfig
     base_model_prefix = "backbone"
-    _no_split_modules = ["LafaDecoderLayer", "LafaAdaLN"]
+    _no_split_modules = ["LafaDecoderLayer", "LafaQwen3DecoderLayer", "LafaAdaLN"]
     _keep_in_fp32_modules = ["rotary_emb"]
     # The packed [clean | noisy] mask is a dense additive mask, which FlashAttention cannot take.
     _supports_sdpa = True
@@ -231,25 +241,24 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
     ) -> None:
         """Build the backbone, the time embedder, the adaLNs and the self-conditioning layers.
 
+        With ``flow_config.adaln_share_layers`` there is one adaLN, ``adaln_layers.0``; otherwise one per decoder
+        layer.
+
         Args:
             config: The Lafa configuration.
             backend: Selects the kernels; defaults to ``BackendConfig()``.
             logits_dtype: Dtype of the logits; None keeps the head weight's dtype.
 
         Raises:
-            NotImplementedError: If ``config`` ties the word embeddings, or asks for a variant not ported yet: a
-                Qwen3 backbone, a shared adaLN or two-time conditioning.
+            NotImplementedError: If ``config`` ties the word embeddings, has a backbone other than Qwen2 or Qwen3, or
+                asks for two-time conditioning, which is not ported yet.
         """
         reject_unsupported_tie_word_embeddings(type(self), config)
         flow = config.flow_settings
         backbone_config = config.backbone_config
-        if not isinstance(backbone_config, Qwen2Config):
+        if not isinstance(backbone_config, (Qwen2Config, Qwen3Config)):
             raise NotImplementedError(
-                f"Lafa on a {type(backbone_config).__name__} backbone is not ported yet; only Qwen2 is."
-            )
-        if flow.adaln_share_layers:
-            raise NotImplementedError(
-                "Lafa with one adaLN shared by every layer (`adaln_share_layers`) is not ported yet."
+                f"Lafa on a {type(backbone_config).__name__} backbone is not supported; Qwen2 and Qwen3 are."
             )
         if flow.two_time:
             raise NotImplementedError("Lafa two-time conditioning (`two_time`, distilled students) is not ported yet.")
@@ -271,7 +280,7 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
                     init_scale=flow.adaln_init_scale,
                     gate_init=flow.adaln_gate_init,
                 )
-                for _ in range(backbone_config.num_hidden_layers)
+                for _ in range(1 if flow.adaln_share_layers else backbone_config.num_hidden_layers)
             ]
         )
         # Residual self-conditioning; zero weights make it the identity.
@@ -337,7 +346,8 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
     def _layer_modulations(self, time_embedding: torch.Tensor) -> list[LafaModulation]:
         """Compute each decoder layer's modulation from the time embedding.
 
-        Each layer has its own adaLN here. A shared adaLN would compute one modulation and return it for every layer.
+        A shared adaLN is computed once and its modulation passed to every layer. The original calls it in each layer
+        instead, which gives the same tensors.
 
         Args:
             time_embedding: Time embedding ``[B, S, H]``.
@@ -345,6 +355,8 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
         Returns:
             One modulation per decoder layer.
         """
+        if self.flow.adaln_share_layers:
+            return [self.adaln_layers[0](time_embedding)] * self.config.backbone_config.num_hidden_layers
         return [adaln(time_embedding) for adaln in self.adaln_layers]
 
     def _self_conditioning_layers(self) -> tuple[nn.Linear, nn.Linear]:
