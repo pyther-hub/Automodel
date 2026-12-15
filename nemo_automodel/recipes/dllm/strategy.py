@@ -11,6 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Provenance: LafaStrategy is adapted from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag
+# ref-baseline, commit 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
+#   src/lafa/flow_model.py (FlowModelWrapper: _sample_noise lines 248-249, _warp_active and _sample_t_units lines
+#     361-369, the time and noise draws of _prepare_flow_input lines 614-628, _use_self_cond_this_step lines 854-866)
+# Changes: the draws come from the recipe's per-sample generators, so they depend on the step and the sample's place
+# in the global batch alone; the losses divide by the step's token counts (see LafaLoss).
 
 """Model-specific strategies for diffusion LLM (dLLM) training.
 
@@ -33,7 +40,8 @@ import bisect
 import logging
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager, nullcontext
-from typing import Dict, Tuple
+from dataclasses import asdict, dataclass
+from typing import Dict, NamedTuple, Tuple
 
 import torch
 import torch.nn as nn
@@ -50,6 +58,7 @@ from nemo_automodel.components.datasets.dllm.corruption import (
     corrupt_uniform,
     corrupt_uniform_random,
 )
+from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.distributed.utils import get_sync_ctx
 from nemo_automodel.components.loss.dllm_loss import (
@@ -57,11 +66,17 @@ from nemo_automodel.components.loss.dllm_loss import (
     DLLMLossOutput,
     HybridDiffusionLLMLoss,
     IDLMLoss,
+    LafaLoss,
+    LafaLossOutput,
     MDLMCrossEntropyLoss,
     SCDDLoss,
     UnoDistillLoss,
+    lafa_flow_mask,
     scdd_schedule,
 )
+from nemo_automodel.components.models.lafa.config import LafaConfig, LafaFlowSettings
+from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
+from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
 
 logger = logging.getLogger(__name__)
 
@@ -1423,6 +1438,590 @@ class BlockDiffusionStrategy(DLLMStrategy):
         return batch
 
 
+@dataclass(frozen=True)
+class _LafaTrainingSettings:
+    """Lafa's training behaviour: the ``dllm`` section's keys, each defaulting to the original's value.
+
+    A Lafa checkpoint's ``flow_config`` holds the same keys, as the settings it was trained with; this strategy reads
+    them from the ``dllm`` section and :meth:`differences` reports where the two disagree.
+    """
+
+    flow_ce_weight: float
+    flow_ce_enable: bool
+    ar_loss: bool
+    ar_loss_weight: float
+    denoise_mse_weight: float
+    sc_drop_rate: float
+    time_warp_start_step: int
+    warp_uniform_est: bool
+    warp_est_every: int
+    warp_est_samples: int
+
+    @classmethod
+    def from_flow(cls, flow: LafaFlowSettings) -> _LafaTrainingSettings:
+        """Take the training keys of a checkpoint's flow settings."""
+        return cls(
+            flow_ce_weight=flow.flow_ce_weight,
+            flow_ce_enable=flow.flow_ce_enable,
+            ar_loss=flow.ar_loss,
+            ar_loss_weight=flow.ar_loss_weight,
+            denoise_mse_weight=flow.denoise_mse_weight,
+            sc_drop_rate=flow.sc_drop_rate,
+            time_warp_start_step=flow.time_warp_start_step,
+            warp_uniform_est=flow.warp_uniform_est,
+            warp_est_every=flow.warp_est_every,
+            warp_est_samples=flow.warp_est_samples,
+        )
+
+    @classmethod
+    def from_section(cls, dllm_cfg: dict) -> _LafaTrainingSettings:
+        """Read the training keys of the ``dllm`` section; a key it leaves out takes the original's default."""
+        defaults = cls.from_flow(LafaFlowSettings())
+        return cls(
+            flow_ce_weight=float(dllm_cfg.get("flow_ce_weight", defaults.flow_ce_weight)),
+            flow_ce_enable=bool(dllm_cfg.get("flow_ce_enable", defaults.flow_ce_enable)),
+            ar_loss=bool(dllm_cfg.get("ar_loss", defaults.ar_loss)),
+            ar_loss_weight=float(dllm_cfg.get("ar_loss_weight", defaults.ar_loss_weight)),
+            denoise_mse_weight=float(dllm_cfg.get("denoise_mse_weight", defaults.denoise_mse_weight)),
+            sc_drop_rate=float(dllm_cfg.get("sc_drop_rate", defaults.sc_drop_rate)),
+            time_warp_start_step=int(dllm_cfg.get("time_warp_start_step", defaults.time_warp_start_step)),
+            warp_uniform_est=bool(dllm_cfg.get("warp_uniform_est", defaults.warp_uniform_est)),
+            warp_est_every=int(dllm_cfg.get("warp_est_every", defaults.warp_est_every)),
+            warp_est_samples=int(dllm_cfg.get("warp_est_samples", defaults.warp_est_samples)),
+        )
+
+    def differences(self, checkpoint: _LafaTrainingSettings) -> list[str]:
+        """Describe each key whose value differs from the checkpoint's."""
+        own, theirs = asdict(self), asdict(checkpoint)
+        return [f"{key}: dllm {own[key]!r}, checkpoint {theirs[key]!r}" for key in own if own[key] != theirs[key]]
+
+
+class _LafaModelSettings(NamedTuple):
+    """What :class:`LafaStrategy` reads from the model and the recipe at setup."""
+
+    block_size: int
+    hidden_size: int
+    noise_std: float
+    enable_self_cond: bool
+    time_warper: LafaTimeWarper
+    defer_fsdp_grad_sync: bool
+
+
+class LafaFlowDraw(NamedTuple):
+    """The random inputs of one Lafa training forward.
+
+    Attributes:
+        noise: Float32 Tensor of shape [batch, sequence, hidden]: Gaussian noise of standard deviation
+            ``noise_sigma * noise_scale_mult``.
+        t: Float32 Tensor of shape [batch, sequence]: the flow time of each position.
+    """
+
+    noise: torch.Tensor
+    t: torch.Tensor
+
+
+class LafaFitDraw(NamedTuple):
+    """The random inputs of one time-warper estimation forward.
+
+    Attributes:
+        noise: Float32 Tensor of shape [batch, sequence, hidden], as in :class:`LafaFlowDraw`.
+        t: Float32 Tensor of shape [batch, blocks]: the uniform time of each block's anchor position.
+        anchor: Long Tensor of shape [batch, blocks]: each block's anchor position, in ``[0, bd_size)``.
+    """
+
+    noise: torch.Tensor
+    t: torch.Tensor
+    anchor: torch.Tensor
+
+
+class LafaLossSums(NamedTuple):
+    """Lafa's loss components summed over a step's micro-batches on this rank.
+
+    Each micro-batch's component is divided by the step's token count already, so the sum over micro-batches and
+    data-parallel ranks is the step's value, as for ``dllm_loss``.
+
+    Attributes:
+        flow_ce_loss: Scalar Tensor.
+        ar_loss: Scalar Tensor, or ``None`` when the AR loss is off.
+        denoise_mse_loss: Scalar Tensor, or ``None`` when its weight is 0.
+    """
+
+    flow_ce_loss: torch.Tensor
+    ar_loss: torch.Tensor | None
+    denoise_mse_loss: torch.Tensor | None
+
+
+def _accumulate(total: torch.Tensor | None, term: torch.Tensor | None) -> torch.Tensor | None:
+    """Add an optional scalar Tensor to an optional running total."""
+    if term is None:
+        return total
+    return term if total is None else total + term
+
+
+class LafaStrategy(DLLMStrategy):
+    """Strategy for Lafa: block-wise flow matching in embedding space (:class:`LafaForCausalLM`).
+
+    - Corruption: each answer position's embedding becomes ``(1 - t) * noise + t * clean``; prompt and padding stay
+      clean. The model interpolates; this strategy draws the Gaussian ``noise``, of standard deviation
+      ``noise_sigma * noise_scale_mult``, and the flow time ``t``: one uniform time per block before
+      ``dllm.time_warp_start_step``, then one quantile per block that the time warper maps to each position's time.
+      Each sample draws from a generator the recipe seeds by the step and the sample's place in the global batch, and
+      each micro-batch samples the warper as it stands then.
+    - Forward: the model packs ``[clean | noisy]`` into one pass. On a training step whose seeded coin comes up, a
+      no-grad self-conditioning pass runs first; the coin is the original's, the same on every rank.
+    - Loss: :class:`LafaLoss`. ``"noise"`` normalization: the flow losses divide by the step's flow tokens (answer
+      positions whose whole block is answer), the AR loss by its targets (answer positions after a sequence's first).
+    - Time warper: after each training micro-batch's backward, its EMA histograms are updated from observed flow
+      losses. With ``dllm.warp_uniform_est``, on every ``warp_est_every``-th step each micro-batch runs
+      ``warp_est_samples`` extra no-grad forwards at uniform anchor times; otherwise the micro-batch's own losses are
+      used. Every rank updates every micro-batch, in the same order, since the update reduces over the data-parallel
+      group.
+
+    Training settings come from the ``dllm`` section, with the original's defaults; setup warns where they differ
+    from the checkpoint's ``flow_config``. The block size, the noise scale, the self-conditioning layers and the
+    warper's shape come from the model. Needs ``LafaSFTRecipe``, which builds the time warper before the checkpoint
+    loads and seeds the draws, FSDP2, and no context parallelism.
+    """
+
+    # The original's self-conditioning coin: torch.rand(1) of a CPU generator seeded with this plus the step.
+    _SELF_COND_SEED = 0x5C0FF
+
+    def __init__(self) -> None:
+        self._training = _LafaTrainingSettings.from_flow(LafaFlowSettings())
+        self._loss_fn: LafaLoss | None = None
+        self._model_settings: _LafaModelSettings | None = None
+        self._loss_sums: LafaLossSums | None = None
+
+    @property
+    def normalization_mode(self) -> str:
+        """``"noise"``: the flow losses divide by the step's flow tokens."""
+        return "noise"
+
+    def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
+        """Read Lafa's training settings from the ``dllm`` section and build :class:`LafaLoss`.
+
+        Keys, each with the original's default: ``flow_ce_weight``, ``flow_ce_enable``, ``ar_loss``,
+        ``ar_loss_weight``, ``denoise_mse_weight``, ``sc_drop_rate``, ``time_warp_start_step``,
+        ``warp_uniform_est``, ``warp_est_every`` and ``warp_est_samples``.
+
+        Args:
+            dllm_cfg: The ``dllm`` section.
+
+        Returns:
+            The loss module.
+        """
+        self._training = _LafaTrainingSettings.from_section(dllm_cfg)
+        self._loss_fn = LafaLoss(
+            flow_ce_weight=self._training.flow_ce_weight,
+            flow_ce_enable=self._training.flow_ce_enable,
+            ar_loss=self._training.ar_loss,
+            ar_loss_weight=self._training.ar_loss_weight,
+            denoise_mse_weight=self._training.denoise_mse_weight,
+        )
+        return self._loss_fn
+
+    def setup_extra(self, recipe) -> None:
+        """Check the model and the parallel setup, read the model's flow settings and the recipe's time warper.
+
+        Lafa has no mask token, so a missing ``dllm.mask_token_id`` gets a placeholder, which nothing reads, to
+        satisfy the recipe's check. A ``dllm`` training key that differs from the checkpoint's ``flow_config`` is
+        logged as a warning: the ``dllm`` value is used, which is deliberate when fine-tuning with other settings.
+
+        Args:
+            recipe: The ``LafaSFTRecipe``.
+
+        Raises:
+            ValueError: If the model is not one :class:`LafaForCausalLM`, the distributed strategy is not FSDP2,
+                context parallelism is on, or the recipe has no time warper.
+            NotImplementedError: If the model's time warper is shared by the block positions, which is not ported.
+        """
+        if recipe.mask_token_id is None:
+            recipe.mask_token_id = 0
+        model = recipe.model_parts[0]
+        if len(recipe.model_parts) != 1 or not isinstance(model, LafaForCausalLM):
+            raise ValueError(
+                f"dllm.mode lafa trains one LafaForCausalLM, got {[type(m).__name__ for m in recipe.model_parts]}."
+            )
+        config = model.config
+        if not isinstance(config, LafaConfig):
+            raise ValueError(f"A LafaForCausalLM has a LafaConfig, got {type(config).__name__}.")
+        flow = model.flow
+        if not flow.time_warp_per_position:
+            raise NotImplementedError(
+                "Lafa training with a time warper shared by the block positions (`time_warp_per_position: false`) "
+                "is not ported yet."
+            )
+        distributed_config = recipe.distributed_config
+        if not isinstance(distributed_config, FSDP2Config):
+            raise ValueError(
+                f"Lafa trains with FSDP2 (distributed.strategy: fsdp2), got {type(distributed_config).__name__}."
+            )
+        if recipe._get_cp_group_size() > 1:
+            raise ValueError("Lafa does not support context parallelism (cp_size must be 1).")
+        try:
+            time_warper = recipe.time_warper
+        except AttributeError as error:
+            raise ValueError("dllm.mode lafa needs `recipe: LafaSFTRecipe`, which builds the time warper.") from error
+        if not isinstance(time_warper, LafaTimeWarper):
+            raise ValueError(f"The recipe's time_warper must be a LafaTimeWarper, got {type(time_warper).__name__}.")
+        differences = self._training.differences(_LafaTrainingSettings.from_flow(flow))
+        if differences:
+            logger.warning(
+                "The dllm section's Lafa training settings differ from the checkpoint's flow_config; the dllm "
+                "section's are used:\n  %s",
+                "\n  ".join(differences),
+            )
+        self._model_settings = _LafaModelSettings(
+            block_size=flow.bd_size,
+            hidden_size=config.backbone_config.hidden_size,
+            noise_std=float(config.noise_sigma) * flow.noise_scale_mult,
+            enable_self_cond=flow.enable_self_cond,
+            time_warper=time_warper,
+            defer_fsdp_grad_sync=distributed_config.defer_fsdp_grad_sync,
+        )
+
+    def _settings(self) -> _LafaModelSettings:
+        if self._model_settings is None:
+            raise RuntimeError("LafaStrategy.setup_extra must run before training.")
+        return self._model_settings
+
+    def pre_step(self, recipe, batches) -> tuple[int, int]:
+        """Count the step's flow and AR tokens; the draws happen per micro-batch in :meth:`forward_backward`.
+
+        Args:
+            recipe: The ``LafaSFTRecipe``; unused.
+            batches: Micro-batch dicts whose ``loss_mask`` is a Tensor of shape [batch, sequence], nonzero at answer
+                positions; ``sequence`` is a positive multiple of ``bd_size``.
+
+        Returns:
+            ``(num_flow_tokens, num_ar_tokens)``, raw local counts: the answer positions whose whole block is answer,
+            and the answer positions after a sequence's first. The recipe reports the second as its supervised tokens.
+        """
+        block_size = self._settings().block_size
+        num_flow_tokens = 0
+        num_ar_tokens = 0
+        for batch in batches:
+            answer_mask = batch["loss_mask"].bool()
+            num_flow_tokens += int(lafa_flow_mask(answer_mask, block_size).sum())
+            num_ar_tokens += int(answer_mask[:, 1:].sum())
+        return num_flow_tokens, num_ar_tokens
+
+    def apply_corruption(
+        self,
+        input_ids: torch.Tensor,
+        loss_mask: torch.Tensor,
+        mask_token_id: int,
+        *,
+        eps: float,
+        block_size: int | None,
+        half_life_ratio: float | None,
+        generator: torch.Generator | None = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Leave the tokens as they are: Lafa corrupts embeddings, which :meth:`sample_flow` and the model do.
+
+        Required by the abstract interface; the Lafa path never calls it.
+
+        Args:
+            input_ids: Token ids, Long Tensor of shape [batch, sequence].
+            loss_mask: Tensor of shape [batch, sequence], nonzero at answer positions.
+
+        Returns:
+            ``(noisy_input_ids, noise_mask, p_mask)``: ``input_ids`` unchanged, the answer positions as a bool Tensor
+            of shape [batch, sequence], and a Float32 Tensor of ones of shape [batch, sequence].
+        """
+        return input_ids.clone(), loss_mask.bool(), torch.ones(input_ids.shape, device=input_ids.device)
+
+    def prepare_batch(self, batch, noisy_input_ids, noise_mask, clean_input_ids):
+        """Return ``batch`` unchanged: Lafa's model takes the clean ``input_ids`` and adds the noise itself.
+
+        Unused on the Lafa path, whose :meth:`forward_backward` builds the model's inputs; kept for the abstract
+        interface.
+        """
+        return batch
+
+    def sample_flow(self, input_ids: torch.Tensor, generators: list[torch.Generator], *, step: int) -> LafaFlowDraw:
+        """Draw the noise and the flow times of a micro-batch, one sample at a time.
+
+        Per sample, one uniform quantile per block, then the noise. Before ``time_warp_start_step`` the quantile is
+        the block's time at every position; from then on the time warper maps it to a time for each position.
+
+        Args:
+            input_ids: Token ids, Long Tensor of shape [batch, sequence]; ``sequence`` is a positive multiple of
+                ``bd_size``.
+            generators: One seeded generator per row, on ``input_ids``' device.
+            step: The optimizer step.
+
+        Returns:
+            The draws; see :class:`LafaFlowDraw`.
+
+        Raises:
+            ValueError: If there is not one generator per row.
+        """
+        settings = self._settings()
+        batch_size, length = input_ids.shape
+        if len(generators) != batch_size:
+            raise ValueError(f"Expected one generator per row ({batch_size}), got {len(generators)}.")
+        warp_active = step >= self._training.time_warp_start_step
+        noises, times = [], []
+        for generator in generators:
+            quantile = torch.rand(length // settings.block_size, generator=generator, device=input_ids.device)
+            if warp_active:
+                t = settings.time_warper.sample_coupled(quantile).to(input_ids.device)  # [blocks, block_size]
+            else:
+                t = quantile.unsqueeze(-1).expand(-1, settings.block_size)
+            times.append(t.reshape(1, length))
+            noises.append(
+                torch.randn(1, length, settings.hidden_size, generator=generator, device=input_ids.device)
+                * settings.noise_std
+            )
+        return LafaFlowDraw(noise=torch.cat(noises), t=torch.cat(times))
+
+    def sample_fit(self, input_ids: torch.Tensor, generators: list[torch.Generator]) -> LafaFitDraw:
+        """Draw the inputs of one time-warper estimation forward, one sample at a time.
+
+        Per sample: a uniform time and a random anchor position for each block, then the noise.
+
+        Args:
+            input_ids: Token ids, Long Tensor of shape [batch, sequence]; ``sequence`` is a positive multiple of
+                ``bd_size``.
+            generators: One seeded generator per row, on ``input_ids``' device.
+
+        Returns:
+            The draws; see :class:`LafaFitDraw`.
+
+        Raises:
+            ValueError: If there is not one generator per row.
+        """
+        settings = self._settings()
+        batch_size, length = input_ids.shape
+        if len(generators) != batch_size:
+            raise ValueError(f"Expected one generator per row ({batch_size}), got {len(generators)}.")
+        num_blocks, device = length // settings.block_size, input_ids.device
+        times, anchors, noises = [], [], []
+        for generator in generators:
+            times.append(torch.rand(1, num_blocks, generator=generator, device=device))
+            anchors.append(torch.randint(0, settings.block_size, (1, num_blocks), generator=generator, device=device))
+            noises.append(
+                torch.randn(1, length, settings.hidden_size, generator=generator, device=device) * settings.noise_std
+            )
+        return LafaFitDraw(noise=torch.cat(noises), t=torch.cat(times), anchor=torch.cat(anchors))
+
+    def _self_condition_this_step(self, step: int) -> bool:
+        """Return the original's self-conditioning coin for ``step``: the same on every rank and micro-batch."""
+        generator = torch.Generator().manual_seed(self._SELF_COND_SEED + step)
+        return torch.rand(1, generator=generator).item() > self._training.sc_drop_rate
+
+    def take_loss_sums(self) -> LafaLossSums:
+        """Return the loss components summed over the micro-batches since the last call on this rank, and reset them.
+
+        Raises:
+            RuntimeError: If no training micro-batch has run since the last call.
+        """
+        sums, self._loss_sums = self._loss_sums, None
+        if sums is None:
+            raise RuntimeError("No Lafa training micro-batch has run since the loss components were last taken.")
+        return sums
+
+    def _record_loss_sums(self, losses: LafaLossOutput) -> None:
+        sums = self._loss_sums
+        self._loss_sums = LafaLossSums(
+            flow_ce_loss=_accumulate(None if sums is None else sums.flow_ce_loss, losses.flow_ce_loss),
+            ar_loss=_accumulate(None if sums is None else sums.ar_loss, losses.ar_loss),
+            denoise_mse_loss=_accumulate(None if sums is None else sums.denoise_mse_loss, losses.denoise_mse_loss),
+        )
+
+    def forward_backward(
+        self,
+        recipe,
+        idx: int,
+        batch: dict,
+        *,
+        loss_buffer: list,
+        num_diffusion_tokens: int,
+        num_ar_tokens: int | None = None,
+        num_batches: int,
+        is_train: bool = True,
+    ) -> None:
+        """Run one micro-batch: draw ``t`` and the noise, run the model, the loss and its backward, then the warper.
+
+        Args:
+            recipe: The ``LafaSFTRecipe``.
+            idx: Index of the micro-batch in the step; seeds its draws.
+            batch: Micro-batch dict; its ``input_ids`` (Long) and ``loss_mask`` (nonzero at answer positions) are
+                Tensors of shape [batch, sequence].
+            loss_buffer: Receives the micro-batch's total loss, detached.
+            num_diffusion_tokens: The step's flow tokens over every micro-batch and data-parallel rank.
+            num_ar_tokens: The step's AR tokens likewise; None divides the AR loss by the micro-batch's own.
+            num_batches: Micro-batches in the step.
+            is_train: Run self-conditioning, the backward and the warper update, and record the loss components;
+                False for validation.
+        """
+        settings = self._settings()
+        loss_fn = self._loss_fn
+        if loss_fn is None:
+            raise RuntimeError("LafaStrategy.create_loss_fn must run before training.")
+        device = recipe.dist_env.device
+        input_ids = batch["input_ids"].to(device, non_blocking=True)
+        answer_mask = batch["loss_mask"].to(device, non_blocking=True).bool()
+        flow_mask = lafa_flow_mask(answer_mask, settings.block_size)
+        step = int(recipe.step_scheduler.step)
+        draw = self.sample_flow(input_ids, recipe.sample_generators(input_ids, microbatch_idx=idx), step=step)
+        self_condition = is_train and settings.enable_self_cond and self._self_condition_this_step(step)
+
+        model = recipe.model_parts[0]
+        sync_ctx = (
+            get_sync_ctx(model, idx == num_batches - 1, defer_fsdp_grad_sync=settings.defer_fsdp_grad_sync)
+            if is_train
+            else nullcontext()
+        )
+        te_ctx = recipe.te_quantization.maybe_te_autocast() if recipe.te_quantization is not None else nullcontext()
+        autocast_dtype = recipe._forward_autocast_dtype
+        autocast_ctx = (
+            torch.autocast(device_type="cuda", dtype=autocast_dtype) if autocast_dtype is not None else nullcontext()
+        )
+        with sync_ctx, te_ctx, autocast_ctx:
+            output: LafaOutput = model(
+                input_ids,
+                answer_mask,
+                t=draw.t,
+                noise=draw.noise,
+                self_condition=self_condition,
+                expected_embeddings=loss_fn.denoise_mse_weight > 0,
+            )
+            losses = loss_fn(
+                output.logits,
+                target_ids=input_ids,
+                answer_mask=answer_mask,
+                flow_mask=flow_mask,
+                clean_embeddings=output.clean_embeddings,
+                expected_embeddings=output.expected_embeddings,
+                num_flow_tokens=num_diffusion_tokens,
+                num_ar_tokens=num_ar_tokens,
+            )
+            loss_buffer.append(losses.total_loss.detach().clone())
+            recipe._dllm_loss_buffer.append(losses.dllm_loss)
+            if is_train:
+                self._record_loss_sums(losses)
+                (losses.total_loss * recipe._get_dp_group_size(include_cp=True)).backward()
+                # After the backward, so the estimation forwards do not add to the autograd graph's memory.
+                self._update_time_warper(
+                    recipe,
+                    model,
+                    idx=idx,
+                    step=step,
+                    input_ids=input_ids,
+                    answer_mask=answer_mask,
+                    flow_mask=flow_mask,
+                    t=draw.t,
+                    token_loss=losses.flow_token_loss,
+                )
+
+    def _update_time_warper(
+        self,
+        recipe,
+        model: LafaForCausalLM,
+        *,
+        idx: int,
+        step: int,
+        input_ids: torch.Tensor,
+        answer_mask: torch.Tensor,
+        flow_mask: torch.Tensor,
+        t: torch.Tensor,
+        token_loss: torch.Tensor,
+    ) -> None:
+        """Move the time warper's histograms toward the flow losses seen at each block position.
+
+        With ``warp_uniform_est`` the losses come from extra no-grad forwards at uniform anchor times, on every
+        ``warp_est_every``-th step only; otherwise they are the micro-batch's own. Every rank calls this for every
+        micro-batch and updates every block position, so the reduction over the data-parallel group stays in step.
+
+        Args:
+            recipe: The ``LafaSFTRecipe``.
+            model: The model.
+            idx: Index of the micro-batch in the step.
+            step: The optimizer step.
+            input_ids: Token ids, Long Tensor of shape [batch, sequence].
+            answer_mask: Bool Tensor of shape [batch, sequence].
+            flow_mask: Bool Tensor of shape [batch, sequence]: the positions the flow losses count.
+            t: Float32 Tensor of shape [batch, sequence]: the micro-batch's flow times.
+            token_loss: Float32 Tensor of shape [batch, sequence]: the micro-batch's flow loss at each position.
+        """
+        training = self._training
+        settings = self._settings()
+        if training.warp_uniform_est:
+            if step % max(1, training.warp_est_every) != 0:
+                return
+            fits = [
+                self._estimate_losses(
+                    recipe, model, idx=idx, stream=1 + sample, input_ids=input_ids, answer_mask=answer_mask
+                )
+                for sample in range(max(1, training.warp_est_samples))
+            ]
+            times = torch.cat([fit[0] for fit in fits])
+            losses = torch.cat([fit[1] for fit in fits])
+            mask = flow_mask.repeat(len(fits), 1)
+        else:
+            times, losses, mask = t, token_loss, flow_mask
+        positions = torch.arange(input_ids.shape[1], device=input_ids.device) % settings.block_size
+        process_group = recipe._get_dp_process_group(include_cp=True)
+        for position in range(settings.block_size):
+            selected = mask & (positions == position)
+            settings.time_warper.update(
+                times[selected], losses[selected], position=position, process_group=process_group
+            )
+
+    @torch.no_grad()
+    def _estimate_losses(
+        self,
+        recipe,
+        model: LafaForCausalLM,
+        *,
+        idx: int,
+        stream: int,
+        input_ids: torch.Tensor,
+        answer_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one estimation forward and return its flow times and flow loss at each position.
+
+        Each block's anchor position is at a uniform time; the other positions are at the times of the same
+        quantile of their own histograms. No self-conditioning.
+
+        Args:
+            recipe: The ``LafaSFTRecipe``.
+            model: The model.
+            idx: Index of the micro-batch in the step.
+            stream: Which of the micro-batch's seeded streams to draw from; 0 is the training draw.
+            input_ids: Token ids, Long Tensor of shape [batch, sequence].
+            answer_mask: Bool Tensor of shape [batch, sequence].
+
+        Returns:
+            ``(t, token_loss)``, each a Tensor of shape [batch, sequence].
+        """
+        loss_fn = self._loss_fn
+        if loss_fn is None:
+            raise RuntimeError("LafaStrategy.create_loss_fn must run before training.")
+        settings = self._settings()
+        draw = self.sample_fit(input_ids, recipe.sample_generators(input_ids, microbatch_idx=idx, stream=stream))
+        batch_size, length = input_ids.shape
+        t = settings.time_warper.coupled_fit_times(draw.t.reshape(-1), draw.anchor.reshape(-1))
+        t = t.reshape(batch_size, length)  # [batch * blocks, block_size] -> [batch, sequence]
+        output: LafaOutput = model(
+            input_ids,
+            answer_mask,
+            t=t,
+            noise=draw.noise,
+            self_condition=False,
+            expected_embeddings=loss_fn.denoise_mse_weight > 0,
+        )
+        token_loss = loss_fn.flow_token_loss(
+            output.logits,
+            target_ids=input_ids,
+            clean_embeddings=output.clean_embeddings,
+            expected_embeddings=output.expected_embeddings,
+        )
+        return t, token_loss
+
+
 DLLM_STRATEGIES: Dict[str, type] = {
     "mdlm": MDLMStrategy,
     "scdd": SCDDStrategy,
@@ -1431,6 +2030,7 @@ DLLM_STRATEGIES: Dict[str, type] = {
     "uno": UnoStrategy,
     "dflash": DFlashStrategy,
     "block_diffusion": BlockDiffusionStrategy,
+    "lafa": LafaStrategy,
 }
 
 
