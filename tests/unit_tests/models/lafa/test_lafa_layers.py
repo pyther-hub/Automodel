@@ -41,7 +41,7 @@ from nemo_automodel.components.models.qwen2.model import Qwen2DecoderLayer
 from nemo_automodel.components.models.qwen3.model import Qwen3DecoderLayer
 
 FIXTURES = Path(__file__).with_name("fixtures")
-REFERENCE = np.load(FIXTURES / "reference.npz")
+REFERENCE = np.load(FIXTURES / "reference.npz", allow_pickle=False)
 METADATA = json.loads((FIXTURES / "reference.json").read_text())
 FLOW = METADATA["flow_settings"]
 HIDDEN = METADATA["backbone_config"]["hidden_size"]

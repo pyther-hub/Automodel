@@ -1,0 +1,47 @@
+---
+title: "lafa-0.5B"
+description: "Fine-tune lafa-0.5B, a block-wise flow-matching language model, with NeMo AutoModel using LafaSFTRecipe and the lafa dLLM mode."
+slug: model-coverage/dllm/lafa-hf/lafa-0.5B
+---
+
+[Lafa](https://github.com/lafa-gh/large-flow-lms) turns an autoregressive Qwen2 or Qwen3 model into a block-wise flow-matching language model. It corrupts each answer block in embedding space, with Gaussian noise interpolated toward the clean embeddings at a per-position flow time, and the model learns to predict the clean tokens. The released checkpoints are [`lafa-hf/lafa-0.5B`](https://huggingface.co/lafa-hf/lafa-0.5B), [`lafa-hf/lafa-7B`](https://huggingface.co/lafa-hf/lafa-7B) and [`lafa-hf/lafa-8B`](https://huggingface.co/lafa-hf/lafa-8B).
+
+## Fine-Tune Lafa
+
+Lafa trains through `LafaSFTRecipe` with the `lafa` dLLM mode:
+
+- Set `recipe: LafaSFTRecipe` and `dllm.mode: lafa`.
+- Train with FSDP2 (`distributed.strategy: fsdp2`) and without context parallelism.
+- The `dllm` section holds the training settings: `flow_ce_weight`, `flow_ce_enable`, `ar_loss`, `ar_loss_weight`, `denoise_mse_weight`, `sc_drop_rate`, `time_warp_start_step`, `warp_uniform_est`, `warp_est_every` and `warp_est_samples`. Each defaults to the original's value, and setup logs a warning for every key that differs from the checkpoint's `flow_config`.
+- The recipe keeps the time warper's state with the checkpoint, so a resumed run continues from the same time distribution.
+
+To start from an autoregressive checkpoint instead of a released Lafa one, convert it first. The converted model predicts exactly as the base model until it is trained:
+
+```bash
+uv run python -m nemo_automodel.components.models.lafa.convert \
+  --source <qwen_checkpoint_dir> --output <lafa_checkpoint_dir> --flow-config <flow_settings.json>
+```
+
+`--flow-config` is a JSON object of flow settings, for example the `flow_config` of a released Lafa `config.json`.
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+|---|---|
+| **Task** | Diffusion Language Modeling |
+| **Architecture** | `LafaForCausalLM` on a Qwen2 or Qwen3 backbone |
+| **Block size** | 4 |
+| **Parallelism** | FSDP2 |
+| **HF Org** | [lafa-hf](https://huggingface.co/lafa-hf) |
+
+### Released Checkpoints
+
+| Model | Backbone |
+|---|---|
+| [`lafa-hf/lafa-0.5B`](https://huggingface.co/lafa-hf/lafa-0.5B) | Qwen2.5 Instruct 0.5B |
+| [`lafa-hf/lafa-7B`](https://huggingface.co/lafa-hf/lafa-7B) | Qwen2.5 Instruct 7B |
+| [`lafa-hf/lafa-8B`](https://huggingface.co/lafa-hf/lafa-8B) | Qwen3 Base 8B |
+
+See the [dLLM Fine-Tuning Guide](/recipes-e2e-examples/dllm-fine-tuning).

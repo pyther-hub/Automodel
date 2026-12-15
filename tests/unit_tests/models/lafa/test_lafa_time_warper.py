@@ -37,7 +37,7 @@ from nemo_automodel.recipes.base_recipe import BaseRecipe
 
 FIXTURES = Path(__file__).with_name("fixtures")
 METADATA = json.loads((FIXTURES / "reference_time_warper.json").read_text())
-with np.load(FIXTURES / "reference_time_warper.npz") as _archive:
+with np.load(FIXTURES / "reference_time_warper.npz", allow_pickle=False) as _archive:
     REFERENCE = {name: torch.from_numpy(_archive[name]) for name in _archive.files}
 NUM_BINS = METADATA["settings"]["num_bins"]
 BLOCK_SIZE = METADATA["settings"]["bd_size"]

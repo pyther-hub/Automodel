@@ -31,9 +31,9 @@ import torch
 from nemo_automodel.components.models.lafa.attention_mask import create_lafa_packed_attention_mask
 
 FIXTURES = Path(__file__).with_name("fixtures")
-MASKS = np.load(FIXTURES / "attention_masks.npz")
+MASKS = np.load(FIXTURES / "attention_masks.npz", allow_pickle=False)
 MASK_METADATA = json.loads((FIXTURES / "attention_masks.json").read_text())
-REFERENCE = np.load(FIXTURES / "reference.npz")
+REFERENCE = np.load(FIXTURES / "reference.npz", allow_pickle=False)
 GRID = sorted(name for name in MASKS.files if name.startswith("grid."))
 SPLITS = sorted(MASK_METADATA["splits"])
 

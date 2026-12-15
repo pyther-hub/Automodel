@@ -41,7 +41,7 @@ from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOut
 FIXTURES = Path(__file__).with_name("fixtures")
 RELEASED = FIXTURES / "released"
 LAYOUTS = json.loads((RELEASED / "released_layouts.json").read_text())
-QWEN3_SHARED = np.load(FIXTURES / "reference_qwen3_shared.npz")
+QWEN3_SHARED = np.load(FIXTURES / "reference_qwen3_shared.npz", allow_pickle=False)
 QWEN3_SHARED_METADATA = json.loads((FIXTURES / "reference_qwen3_shared.json").read_text())
 BACKEND = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", rope="torch", rope_fusion=False)
 ATOL = 1e-5

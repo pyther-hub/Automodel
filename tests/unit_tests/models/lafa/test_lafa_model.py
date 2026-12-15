@@ -40,9 +40,9 @@ from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
 
 FIXTURES = Path(__file__).with_name("fixtures")
-REFERENCE = np.load(FIXTURES / "reference.npz")
+REFERENCE = np.load(FIXTURES / "reference.npz", allow_pickle=False)
 METADATA = json.loads((FIXTURES / "reference.json").read_text())
-SELF_COND = np.load(FIXTURES / "reference_self_cond.npz")
+SELF_COND = np.load(FIXTURES / "reference_self_cond.npz", allow_pickle=False)
 SELF_COND_METADATA = json.loads((FIXTURES / "reference_self_cond.json").read_text())
 FLOW = METADATA["flow_settings"]
 BACKEND = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", rope="torch", rope_fusion=False)

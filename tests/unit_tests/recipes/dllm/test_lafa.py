@@ -48,8 +48,8 @@ from nemo_automodel.recipes.dllm.train_ft import DiffusionLMSFTRecipe
 from nemo_automodel.recipes.dllm.train_lafa import LafaSFTRecipe
 
 FIXTURES = Path(__file__).parents[2] / "models" / "lafa" / "fixtures"
-REFERENCE = np.load(FIXTURES / "reference.npz")
-SELF_COND = np.load(FIXTURES / "reference_self_cond.npz")
+REFERENCE = np.load(FIXTURES / "reference.npz", allow_pickle=False)
+SELF_COND = np.load(FIXTURES / "reference_self_cond.npz", allow_pickle=False)
 METADATA = json.loads((FIXTURES / "reference.json").read_text())
 SELF_COND_METADATA = json.loads((FIXTURES / "reference_self_cond.json").read_text())
 FLOW = METADATA["flow_settings"]
