@@ -42,10 +42,13 @@ with np.load(FIXTURES / "reference_time_warper.npz", allow_pickle=False) as _arc
 NUM_BINS = METADATA["settings"]["num_bins"]
 BLOCK_SIZE = METADATA["settings"]["bd_size"]
 ATOL = 1e-6
+# Sampling divides by a bin's mass after a float32 cumsum, so its rounding noise is about 1e-6 on its own (a float64 run
+# differs from the fixture by up to 8e-7) and changes with the CPU's summation order: 1.7e-6 on a Kaggle x86 host.
+SAMPLING_ATOL = 1e-5
 
 
-def _assert_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
-    torch.testing.assert_close(actual, expected, atol=ATOL, rtol=0.0)
+def _assert_close(actual: torch.Tensor, expected: torch.Tensor, atol: float = ATOL) -> None:
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=0.0)
 
 
 def _warper(per_position: bool, table: torch.Tensor | None = None) -> LafaTimeWarper:
@@ -93,15 +96,17 @@ def test_sampling_matches_reference():
     pooled = _warper(False, REFERENCE["sampling_table"])
     num_steps = REFERENCE["grid"].numel() - 1
 
-    _assert_close(sampler.sample_coupled(REFERENCE["tau"]), REFERENCE["coupled_times"])
-    _assert_close(sampler.coupled_fit_times(REFERENCE["fit_t"], REFERENCE["fit_anchor"]), REFERENCE["fit_times"])
-    _assert_close(sampler.grid_per_position(num_steps), REFERENCE["grid_per_position"])
-    _assert_close(pooled.grid(num_steps), REFERENCE["grid"])
-    _assert_close(sampler.grid(num_steps), REFERENCE["grid"])
+    _assert_close(sampler.sample_coupled(REFERENCE["tau"]), REFERENCE["coupled_times"], SAMPLING_ATOL)
+    _assert_close(
+        sampler.coupled_fit_times(REFERENCE["fit_t"], REFERENCE["fit_anchor"]), REFERENCE["fit_times"], SAMPLING_ATOL
+    )
+    _assert_close(sampler.grid_per_position(num_steps), REFERENCE["grid_per_position"], SAMPLING_ATOL)
+    _assert_close(pooled.grid(num_steps), REFERENCE["grid"], SAMPLING_ATOL)
+    _assert_close(sampler.grid(num_steps), REFERENCE["grid"], SAMPLING_ATOL)
     with torch.random.fork_rng():
         torch.manual_seed(METADATA["seeds"]["sample"])
         samples = pooled.sample(REFERENCE["samples"].numel())
-    _assert_close(samples, REFERENCE["samples"])
+    _assert_close(samples, REFERENCE["samples"], SAMPLING_ATOL)
 
 
 def test_grids_are_pinned_and_times_stay_in_range():
