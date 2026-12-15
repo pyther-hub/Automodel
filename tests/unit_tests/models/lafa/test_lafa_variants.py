@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Provenance: fixtures/reference_qwen3_shared.npz (with its .json metadata) holds one training forward of the original
-# FlowModelWrapper from large-flow-lms (https://github.com/pyther-hub/large-flow-lms) at tag ref-baseline, commit
+# FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen3 under the config/lafa_8b.json
 # flow settings (one adaLN shared by every layer, src/lafa/flow_model.py lines 168-195). It was written by a generator
 # kept outside this repository (it imports the original code), with the settings, seeds and versions recorded in the
@@ -32,6 +32,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from nemo_automodel._transformers.model_init import get_hf_config
+from nemo_automodel.components.loss.dllm_loss import LafaLoss, LafaLossOutput, lafa_flow_mask
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.layers import LafaDecoderLayer, LafaQwen3DecoderLayer
@@ -103,12 +104,37 @@ def _expand(name: str, num_layers: int) -> dict[str, torch.dtype]:
 
 
 def _batch(vocab_size: int, generator: torch.Generator) -> dict[str, torch.Tensor]:
-    """Two rows of 16 tokens; the first 4 and 3 tokens are prompt."""
+    """Two rows of 16 tokens, the first 4 and 3 of them prompt, with one flow time per 4 positions and small noise."""
     input_ids = torch.randint(1, vocab_size, (2, 16), generator=generator)
-    labels = input_ids.clone()
-    labels[0, :4] = -100
-    labels[1, :3] = -100
-    return {"input_ids": input_ids, "labels": labels}
+    answer_mask = torch.ones(2, 16, dtype=torch.bool)
+    answer_mask[0, :4] = False
+    answer_mask[1, :3] = False
+    return {
+        "input_ids": input_ids,
+        "answer_mask": answer_mask,
+        "t": torch.rand(2, 4, generator=generator).repeat_interleave(4, dim=1),
+        "noise": torch.randn(2, 16, TINY_HIDDEN, generator=generator) * 0.05,
+    }
+
+
+def _losses(model: LafaForCausalLM, batch: dict[str, torch.Tensor], output: LafaOutput) -> LafaLossOutput:
+    """Return the losses as the original computes them: each divided by the micro-batch's own count."""
+    flow = model.flow
+    loss = LafaLoss(
+        flow_ce_weight=flow.flow_ce_weight,
+        flow_ce_enable=flow.flow_ce_enable,
+        ar_loss=flow.ar_loss,
+        ar_loss_weight=flow.ar_loss_weight,
+        denoise_mse_weight=flow.denoise_mse_weight,
+    )
+    return loss(
+        output.logits,
+        target_ids=batch["input_ids"],
+        answer_mask=batch["answer_mask"],
+        flow_mask=lafa_flow_mask(batch["answer_mask"], flow.bd_size),
+        clean_embeddings=output.clean_embeddings,
+        expected_embeddings=output.expected_embeddings,
+    )
 
 
 def _perturb(model: LafaForCausalLM, generator: torch.Generator) -> None:
@@ -137,18 +163,15 @@ def test_shared_adaln_equals_per_layer_adaln(name):
     calls = []
     shared.adaln_layers[0].register_forward_hook(lambda module, args, output: calls.append(output))
     batch = _batch(TINY_VOCAB, generator)
-    draws = {
-        "t": torch.rand(2, 4, generator=generator).repeat_interleave(4, dim=1),
-        "noise": torch.randn(2, 16, TINY_HIDDEN, generator=generator) * 0.05,
-    }
 
-    shared_output = shared(**batch, **draws, self_condition=True)
-    per_layer_output = per_layer(**batch, **draws, self_condition=True)
+    shared_output = shared(**batch, self_condition=True, expected_embeddings=True)
+    per_layer_output = per_layer(**batch, self_condition=True, expected_embeddings=True)
 
     assert len(shared.adaln_layers) == 1 and len(per_layer.adaln_layers) == TINY_LAYERS
     # One adaLN call serves every layer of both backbone passes (the self-conditioning pass and the main one).
     assert len(calls) == 1
-    for field in ("loss", "logits", "flow_ce_loss", "ar_loss", "denoise_mse_loss"):
+    # The losses are functions of these outputs alone, so they agree too.
+    for field in ("logits", "clean_embeddings", "expected_embeddings"):
         torch.testing.assert_close(
             getattr(shared_output, field), getattr(per_layer_output, field), atol=0, rtol=0, msg=field
         )
@@ -160,8 +183,9 @@ def test_qwen3_lafa_runs_forward_and_backward(self_condition):
     model = LafaForCausalLM(_tiny_config("lafa-8B", dtype=torch.float32), BACKEND)
     batch = _batch(TINY_VOCAB, torch.Generator().manual_seed(1))
 
-    output = model(**batch, self_condition=self_condition)
-    output.loss.backward()
+    output = model(**batch, self_condition=self_condition, expected_embeddings=True)
+    losses = _losses(model, batch, output)
+    losses.total_loss.backward()
 
     layers = list(model.backbone.model.layers)
     assert all(isinstance(layer, LafaQwen3DecoderLayer) for layer in layers)
@@ -169,7 +193,8 @@ def test_qwen3_lafa_runs_forward_and_backward(self_condition):
     assert isinstance(first, LafaQwen3DecoderLayer)
     assert first.self_attn.head_dim == TINY_HEAD_DIM and first.self_attn.q_proj.bias is None
     assert output.logits.shape == (2, 32, TINY_VOCAB)
-    assert all(torch.isfinite(loss) for loss in (output.loss, output.flow_ce_loss, output.ar_loss))
+    assert losses.ar_loss is not None
+    assert all(torch.isfinite(loss) for loss in (losses.total_loss, losses.flow_ce_loss, losses.ar_loss))
     reached = ["self_attn.q_norm.weight", "self_attn.k_norm.weight", "adaln_layers.0.adaLN_modulation.1.weight"]
     if self_condition:
         reached += ["sc_lin_a.weight", "sc_lin_b.weight"]
@@ -199,25 +224,31 @@ def test_qwen3_shared_forward_matches_reference(attn):
         strict=True,
     )
     input_ids = torch.from_numpy(QWEN3_SHARED["input_ids"])
+    labels = torch.from_numpy(QWEN3_SHARED["labels"])
+    answer_mask = labels != -100
+    # The original's targets are its labels; they are the input ids wherever a loss reads them.
+    assert torch.equal(labels[answer_mask], input_ids[answer_mask])
     block_size = metadata["flow_settings"]["bd_size"]
+    batch = {
+        "input_ids": input_ids,
+        "answer_mask": answer_mask,
+        "t": torch.from_numpy(QWEN3_SHARED["t"]).view(input_ids.shape[0], -1).repeat_interleave(block_size, dim=1),
+        "noise": torch.from_numpy(QWEN3_SHARED["noise"]),
+    }
 
-    output: LafaOutput = model(
-        input_ids,
-        torch.from_numpy(QWEN3_SHARED["labels"]),
-        t=torch.from_numpy(QWEN3_SHARED["t"]).view(input_ids.shape[0], -1).repeat_interleave(block_size, dim=1),
-        noise=torch.from_numpy(QWEN3_SHARED["noise"]),
-    )
+    output = model(**batch, expected_embeddings=True)
+    losses = _losses(model, batch, output)
 
     assert len(model.adaln_layers) == 1
     torch.testing.assert_close(output.logits, torch.from_numpy(QWEN3_SHARED["logits"]), atol=ATOL, rtol=0.0)
-    torch.testing.assert_close(output.flow_ce_loss, torch.tensor(QWEN3_SHARED["loss_flow_ce"]), atol=ATOL, rtol=0.0)
-    assert output.ar_loss is not None and output.denoise_mse_loss is not None
-    torch.testing.assert_close(output.ar_loss, torch.tensor(QWEN3_SHARED["loss_ar"]), atol=ATOL, rtol=0.0)
+    torch.testing.assert_close(losses.flow_ce_loss, torch.tensor(QWEN3_SHARED["loss_flow_ce"]), atol=ATOL, rtol=0.0)
+    assert losses.ar_loss is not None and losses.denoise_mse_loss is not None
+    torch.testing.assert_close(losses.ar_loss, torch.tensor(QWEN3_SHARED["loss_ar"]), atol=ATOL, rtol=0.0)
     torch.testing.assert_close(
-        output.denoise_mse_loss, torch.tensor(QWEN3_SHARED["loss_denoise_mse"]), atol=ATOL, rtol=0.0
+        losses.denoise_mse_loss, torch.tensor(QWEN3_SHARED["loss_denoise_mse"]), atol=ATOL, rtol=0.0
     )
     torch.testing.assert_close(
-        output.loss, torch.tensor(metadata["loss_total"], dtype=torch.float32), atol=ATOL, rtol=0.0
+        losses.total_loss, torch.tensor(metadata["loss_total"], dtype=torch.float32), atol=ATOL, rtol=0.0
     )
 
 

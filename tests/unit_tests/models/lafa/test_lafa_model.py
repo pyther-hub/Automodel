@@ -13,14 +13,15 @@
 # limitations under the License.
 #
 # Provenance: fixtures/reference.npz and fixtures/reference_self_cond.npz (with their .json metadata) hold training
-# forwards of the original FlowModelWrapper from large-flow-lms (https://github.com/pyther-hub/large-flow-lms) at tag
+# forwards of the original FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag
 # ref-baseline, commit 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen2: one at
 # step 0 without self-conditioning, one at step 1 with it. They were written by a generator kept outside this
 # repository (it imports the original code), with the settings, seeds and versions recorded in the .json files. The
 # checks mirror src/lafa/flow_model.py (_prepare_flow_input lines 601-667, the self-conditioning pass lines 868-917,
 # the training forward lines 1258-1326) and src/lafa/loss.py (cross_entropy_loss, lines 5-35).
 
-"""LafaForCausalLM against the original's logits and losses, and its initialisation, checks and registration."""
+"""LafaForCausalLM against the original's logits, and with LafaLoss its losses; its initialisation, checks and
+registration."""
 
 import json
 from pathlib import Path
@@ -33,6 +34,7 @@ from nemo_automodel._transformers.model_capabilities import ModelCapabilities, q
 from nemo_automodel._transformers.registry import ModelRegistry
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 from nemo_automodel.components.distributed.parallelizer import get_model_layer_groups
+from nemo_automodel.components.loss.dllm_loss import LafaLoss, LafaLossOutput, lafa_flow_mask
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
@@ -84,24 +86,59 @@ def _reference_model(archive: np.lib.npyio.NpzFile, attn: str = "eager") -> Lafa
 
 
 def _inputs(archive: np.lib.npyio.NpzFile) -> dict[str, torch.Tensor]:
-    """Return the batch and the original's draws; its ``t`` holds one time per block."""
+    """Return the model's inputs: the batch and the original's draws; its ``t`` holds one time per block."""
     input_ids = torch.from_numpy(archive["input_ids"])
+    labels = torch.from_numpy(archive["labels"])
+    answer_mask = labels != -100
+    # The original's targets are its labels; they are the input ids wherever a loss reads them.
+    assert torch.equal(labels[answer_mask], input_ids[answer_mask])
     t_per_block = torch.from_numpy(archive["t"]).view(input_ids.shape[0], -1)
     return {
         "input_ids": input_ids,
-        "labels": torch.from_numpy(archive["labels"]),
+        "answer_mask": answer_mask,
         "t": t_per_block.repeat_interleave(FLOW["bd_size"], dim=1),
         "noise": torch.from_numpy(archive["noise"]),
     }
 
 
-def _assert_matches(output: LafaOutput, archive: np.lib.npyio.NpzFile, loss_total: float) -> None:
+def _losses(model: LafaForCausalLM, inputs: dict[str, torch.Tensor], output: LafaOutput) -> LafaLossOutput:
+    """Return the losses as the original computes them: each divided by the micro-batch's own count."""
+    flow = model.flow
+    loss = LafaLoss(
+        flow_ce_weight=flow.flow_ce_weight,
+        flow_ce_enable=flow.flow_ce_enable,
+        ar_loss=flow.ar_loss,
+        ar_loss_weight=flow.ar_loss_weight,
+        denoise_mse_weight=flow.denoise_mse_weight,
+    )
+    return loss(
+        output.logits,
+        target_ids=inputs["input_ids"],
+        answer_mask=inputs["answer_mask"],
+        flow_mask=lafa_flow_mask(inputs["answer_mask"], flow.bd_size),
+        clean_embeddings=output.clean_embeddings,
+        expected_embeddings=output.expected_embeddings,
+    )
+
+
+def _forward(
+    model: LafaForCausalLM, archive: np.lib.npyio.NpzFile, *, self_condition: bool = False
+) -> tuple[LafaOutput, LafaLossOutput]:
+    """Run the model on ``archive``'s batch and draws, then LafaLoss on its output."""
+    inputs = _inputs(archive)
+    output = model(**inputs, self_condition=self_condition, expected_embeddings=True)
+    return output, _losses(model, inputs, output)
+
+
+def _assert_matches(
+    output: LafaOutput, losses: LafaLossOutput, archive: np.lib.npyio.NpzFile, loss_total: float
+) -> None:
     torch.testing.assert_close(output.logits, torch.from_numpy(archive["logits"]), **TOLERANCE)
-    torch.testing.assert_close(output.flow_ce_loss, torch.tensor(archive["loss_flow_ce"]), **TOLERANCE)
-    assert output.ar_loss is not None and output.denoise_mse_loss is not None
-    torch.testing.assert_close(output.ar_loss, torch.tensor(archive["loss_ar"]), **TOLERANCE)
-    torch.testing.assert_close(output.denoise_mse_loss, torch.tensor(archive["loss_denoise_mse"]), **TOLERANCE)
-    torch.testing.assert_close(output.loss, torch.tensor(loss_total, dtype=torch.float32), **TOLERANCE)
+    torch.testing.assert_close(losses.flow_ce_loss, torch.tensor(archive["loss_flow_ce"]), **TOLERANCE)
+    assert losses.ar_loss is not None and losses.denoise_mse_loss is not None
+    torch.testing.assert_close(losses.ar_loss, torch.tensor(archive["loss_ar"]), **TOLERANCE)
+    torch.testing.assert_close(losses.denoise_mse_loss, torch.tensor(archive["loss_denoise_mse"]), **TOLERANCE)
+    torch.testing.assert_close(losses.total_loss, torch.tensor(loss_total, dtype=torch.float32), **TOLERANCE)
 
 
 def test_module_tree_matches_original_checkpoint():
@@ -120,9 +157,9 @@ def test_module_tree_matches_original_checkpoint():
 def test_forward_matches_reference(attn):
     model = _reference_model(REFERENCE, attn)
 
-    output = model(**_inputs(REFERENCE))
+    output, losses = _forward(model, REFERENCE)
 
-    _assert_matches(output, REFERENCE, METADATA["loss_total"])
+    _assert_matches(output, losses, REFERENCE, METADATA["loss_total"])
 
 
 @pytest.mark.parametrize("attn", ["eager", "sdpa"])
@@ -132,9 +169,9 @@ def test_self_conditioned_forward_matches_reference(attn):
     model.backbone.register_forward_pre_hook(lambda module, args: backbone_inputs.append(args[0].detach()))
     length = SELF_COND["input_ids"].shape[1]
 
-    output = model(**_inputs(SELF_COND), self_condition=True)
+    output, losses = _forward(model, SELF_COND, self_condition=True)
 
-    _assert_matches(output, SELF_COND, SELF_COND_METADATA["loss_total"])
+    _assert_matches(output, losses, SELF_COND, SELF_COND_METADATA["loss_total"])
     # One no-grad bootstrap pass, then the main pass on the self-conditioned noisy half.
     assert len(backbone_inputs) == 2
     torch.testing.assert_close(
@@ -143,6 +180,8 @@ def test_self_conditioned_forward_matches_reference(attn):
     # Without self-conditioning, the forward is the original's bootstrap pass.
     bootstrap = model(**_inputs(SELF_COND), self_condition=False)
     torch.testing.assert_close(bootstrap.logits, torch.from_numpy(SELF_COND["bootstrap_logits"]), **TOLERANCE)
+    # The expected embeddings are computed only on request.
+    assert bootstrap.expected_embeddings is None
 
 
 def test_zero_self_conditioning_is_identity():
@@ -159,7 +198,8 @@ def test_zero_self_conditioning_is_identity():
 def test_gradients_reach_every_lafa_module():
     model = _reference_model(SELF_COND)
 
-    model(**_inputs(SELF_COND), self_condition=True).loss.backward()
+    _, losses = _forward(model, SELF_COND, self_condition=True)
+    losses.total_loss.backward()
 
     modules = {
         "time_embed": model.time_embed,
@@ -212,7 +252,8 @@ def test_meta_built_model_matches_reference_after_loading():
     Checkpointer.initialize_model_weights(model, torch.device("cpu"))
     model.load_state_dict(_state(REFERENCE), strict=True)
 
-    _assert_matches(model(**_inputs(REFERENCE)), REFERENCE, METADATA["loss_total"])
+    output, losses = _forward(model, REFERENCE)
+    _assert_matches(output, losses, REFERENCE, METADATA["loss_total"])
 
 
 def test_tied_embeddings_are_rejected():
@@ -253,39 +294,18 @@ def test_registry_resolves_lafa():
     assert ModelRegistry.resolve_custom_model_cls("LafaForCausalLM", config) is LafaForCausalLM
 
 
-def test_default_draws_are_one_time_per_block():
-    model = _reference_model(REFERENCE)
-    embedded_times = []
-    model.time_embed.register_forward_pre_hook(lambda module, args: embedded_times.append(args[0]))
-    inputs = _inputs(REFERENCE)
-    length = inputs["input_ids"].shape[1]
-
-    output = model(inputs["input_ids"], inputs["labels"])
-
-    times = embedded_times[0]
-    answer = inputs["labels"] != -100
-    # The clean half and the prompt and padding positions of the noisy half are at time 1.
-    assert (times[:, :length] == 1).all()
-    assert (times[:, length:][~answer] == 1).all()
-    # Answer positions of one block share one time.
-    noisy = torch.where(answer, times[:, length:], torch.nan).view(answer.shape[0], -1, FLOW["bd_size"])
-    for block in noisy.flatten(0, 1):
-        drawn = block[~block.isnan()]
-        assert drawn.numel() == 0 or (drawn == drawn[0]).all()
-    assert torch.isfinite(output.loss)
-
-
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        pytest.param({"input_ids": torch.zeros(2, 6, dtype=torch.long)}, "same shape", id="mismatched-labels"),
+        pytest.param({"input_ids": torch.zeros(2, 6, dtype=torch.long)}, "answer_mask must be", id="answer-mask-shape"),
+        pytest.param({"answer_mask": torch.ones(2, 16, dtype=torch.long)}, "answer_mask must be", id="answer-mask-dtype"),
         pytest.param(
-            {"input_ids": torch.ones(2, 6, dtype=torch.long), "labels": torch.ones(2, 6, dtype=torch.long)},
+            {"input_ids": torch.ones(2, 6, dtype=torch.long), "answer_mask": torch.ones(2, 6, dtype=torch.bool)},
             "multiple of bd_size",
             id="misaligned-length",
         ),
         pytest.param(
-            {"input_ids": torch.ones(2, 2, dtype=torch.long), "labels": torch.ones(2, 2, dtype=torch.long)},
+            {"input_ids": torch.ones(2, 2, dtype=torch.long), "answer_mask": torch.ones(2, 2, dtype=torch.bool)},
             "multiple of bd_size",
             id="short-length",
         ),

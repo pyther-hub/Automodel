@@ -13,15 +13,14 @@
 # limitations under the License.
 #
 # Provenance: the model and its training forward are adapted from large-flow-lms
-# (https://github.com/pyther-hub/large-flow-lms) at tag ref-baseline, commit
+# (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
 #   src/lafa/flow_model.py (FlowModelWrapper: _setup_dit_adaln lines 168-195, with the shared adaLN of
 #     _precompute_shared_adaln lines 295-304, the residual _setup_self_cond lines
-#     197-207, _sample_noise and _interpolate lines 248-253, _prepare_flow_input lines 601-667, _full_block_loss_mask
-#     lines 669-673, _answer_corruption_mask lines 676-678, _denoising_squared_error lines 680-684,
-#     _apply_training_self_condition and _apply_self_cond lines 868-917, _forward_backbone lines 919-955, and the
-#     training forward lines 1258-1326 and 1371-1374)
-#   src/lafa/loss.py (cross_entropy_loss, lines 5-35)
+#     197-207, _interpolate lines 251-253, _prepare_flow_input lines 601-667, _answer_corruption_mask lines 676-678,
+#     the expected embedding of _denoising_squared_error lines 681-682, _apply_training_self_condition and
+#     _apply_self_cond lines 868-917, _forward_backbone lines 919-955, and the training forward's packed pass lines
+#     1258-1289)
 #   src/lafa/modeling_lafa.py (LafaForCausalLM class attributes, lines 30-35)
 #   src/lafa/base_wrapper.py (the backbone wrapper; its no-op _init_weights, lines 42-43, is replaced by Lafa's own
 #     initialisation)
@@ -30,10 +29,8 @@
 
 A training forward packs the clean sequence and a noised copy of it, ``[clean L | noisy L]``, into one backbone pass.
 Every decoder layer is modulated by the flow time of each position through adaLN, one per layer or one shared by all
-layers; the clean half is at time 1. The
-forward returns three losses: next-token cross-entropy on the clean half (AR), cross-entropy of the noisy half against
-the clean tokens (flow CE), and the squared distance between the noisy half's expected embedding and the clean
-embedding (denoise MSE).
+layers; the clean half is at time 1. The forward returns the packed logits and the embeddings the losses need; the
+losses themselves are ``LafaLoss`` (``components/loss/dllm_loss.py``), which the training strategy calls.
 
 Parameter names follow the original checkpoints (``backbone.model.*``, ``backbone.lm_head``, ``time_embed``,
 ``adaln_layers.<i>``, ``sc_lin_a``, ``sc_lin_b``, ``_embed_init_norm``), so they load without a state-dict adapter. A
@@ -74,9 +71,6 @@ from nemo_automodel.components.models.lafa.layers import (
 from nemo_automodel.components.models.llama.rope_utils import Qwen2RotaryEmbedding
 
 __all__ = ["LafaForCausalLM", "LafaOutput"]
-
-# Label of positions that are not supervised: prompt and padding.
-_IGNORE_INDEX = -100
 
 
 class LafaModel(nn.Module):
@@ -185,23 +179,18 @@ class LafaBackbone(nn.Module):
 
 @dataclass(frozen=True)
 class LafaOutput:
-    """Output of a Lafa training forward.
+    """Output of a Lafa training forward: what ``LafaLoss`` needs.
 
     Attributes:
-        loss: The weighted sum of the losses, a scalar.
-        logits: Logits ``[B, 2L, V]`` of the packed sequence, clean half first.
-        flow_ce_loss: Cross-entropy of the noisy half against the clean tokens, over positions whose whole block is
-            supervised.
-        ar_loss: Next-token cross-entropy of the clean half; None when ``flow_config.ar_loss`` is off.
-        denoise_mse_loss: Squared distance between the noisy half's expected embedding and the clean embedding, over
-            the same positions as ``flow_ce_loss``; None when ``flow_config.denoise_mse_weight`` is 0.
+        logits: Tensor of shape [batch, 2 * sequence, vocab]: the packed sequence's logits, clean half first.
+        clean_embeddings: Tensor of shape [batch, sequence, hidden]: the clean tokens' embeddings, in the graph.
+        expected_embeddings: Tensor of shape [batch, sequence, hidden]: the softmax of the noisy half's logits times
+            the embedding table, in the graph; ``None`` unless the forward was asked for it.
     """
 
-    loss: torch.Tensor
     logits: torch.Tensor
-    flow_ce_loss: torch.Tensor
-    ar_loss: torch.Tensor | None
-    denoise_mse_loss: torch.Tensor | None
+    clean_embeddings: torch.Tensor
+    expected_embeddings: torch.Tensor | None
 
 
 class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
@@ -369,81 +358,66 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
             raise ValueError("Lafa self-conditioning needs `flow_config.enable_self_cond`, which this model has off.")
         return self.sc_lin_a, self.sc_lin_b
 
-    def _full_block_mask(self, supervised: torch.Tensor) -> torch.Tensor:
-        """Keep supervised positions whose whole block is supervised.
-
-        Args:
-            supervised: Bool ``[B, L]``.
-
-        Returns:
-            Bool ``[B, L]``.
-        """
-        batch_size, length = supervised.shape
-        block_size = self.flow.bd_size
-        whole_block = supervised.view(batch_size, length // block_size, block_size).all(dim=-1)
-        return supervised & whole_block.repeat_interleave(block_size, dim=1)
-
     def forward(
         self,
         input_ids: torch.Tensor,
-        labels: torch.Tensor,
+        answer_mask: torch.Tensor,
         *,
-        t: torch.Tensor | None = None,
-        noise: torch.Tensor | None = None,
+        t: torch.Tensor,
+        noise: torch.Tensor,
         self_condition: bool = False,
+        expected_embeddings: bool = False,
     ) -> LafaOutput:
-        """Run one training forward and compute the losses.
+        """Run one training forward on the packed ``[clean | noisy]`` sequence.
 
-        Answer positions (``labels != -100``) of the noisy half are corrupted; prompt and padding positions stay
-        clean at time 1. ``t`` and ``noise`` are drawn here unless given; tests give the original's draws.
+        Answer positions of the noisy half are corrupted to ``(1 - t) * noise + t * clean``; prompt and padding
+        positions stay clean at time 1, as does the whole clean half. The caller draws ``t`` and ``noise``.
 
         Args:
-            input_ids: Token ids ``[B, L]``; ``L`` is a positive multiple of ``flow_config.bd_size``.
-            labels: ``input_ids`` with -100 on prompt and padding positions, ``[B, L]``.
-            t: Flow time of each position ``[B, L]``, in [0, 1]. Defaults to one uniform draw per block (the
-                original's warm-up sampling).
-            noise: The noise ``e_0`` ``[B, L, H]``, already scaled. Defaults to standard normal noise times
-                ``noise_sigma * noise_scale_mult``.
+            input_ids: Token ids, Long Tensor of shape [batch, sequence]; ``sequence`` is a positive multiple of
+                ``flow_config.bd_size``.
+            answer_mask: Bool Tensor of shape [batch, sequence], True at answer positions.
+            t: Flow time of each position, Tensor of shape [batch, sequence], in [0, 1]; only answer positions are
+                read.
+            noise: The noise ``e_0``, already scaled, Tensor of shape [batch, sequence, hidden]; cast to the
+                embedding dtype.
             self_condition: Run the self-conditioning pass: a no-grad forward whose noisy-half predictions are fed
                 back through ``sc_lin_a`` and ``sc_lin_b`` before the main forward. The caller decides per step.
+            expected_embeddings: Also return the noisy half's expected embeddings, for the denoising error.
 
         Returns:
-            The losses and the packed logits.
+            The packed logits and the embeddings; see :class:`LafaOutput`.
 
         Raises:
-            ValueError: If the shapes disagree, ``L`` is not a positive multiple of ``bd_size``, or
-                ``self_condition`` is set on a model without self-conditioning.
+            ValueError: If the shapes disagree, ``answer_mask`` is not bool, ``sequence`` is not a positive multiple
+                of ``bd_size``, or ``self_condition`` is set on a model without self-conditioning.
         """
         flow = self.flow
-        if labels.shape != input_ids.shape:
+        if answer_mask.shape != input_ids.shape or answer_mask.dtype != torch.bool:
             raise ValueError(
-                f"Lafa input_ids and labels must have the same shape, got {tuple(input_ids.shape)} and "
-                f"{tuple(labels.shape)}."
+                f"Lafa answer_mask must be a bool Tensor of the input_ids shape {tuple(input_ids.shape)}, got "
+                f"{answer_mask.dtype} {tuple(answer_mask.shape)}."
             )
         batch_size, length = input_ids.shape
         if length < flow.bd_size or length % flow.bd_size != 0:
             raise ValueError(
                 f"Lafa training sequences must be a positive multiple of bd_size ({flow.bd_size}) long, got {length}."
             )
-        if t is not None and t.shape != input_ids.shape:
+        if t.shape != input_ids.shape:
             raise ValueError(f"Lafa t must have shape {tuple(input_ids.shape)}, got {tuple(t.shape)}.")
         self_conditioning_layers = self._self_conditioning_layers() if self_condition else None
         device = input_ids.device
 
         embed_tokens = self.backbone.model.embed_tokens
         clean = embed_tokens(input_ids)
-        if noise is None:
-            noise = torch.randn_like(clean) * self.config.noise_sigma * flow.noise_scale_mult
-        elif noise.shape != clean.shape:
+        if noise.shape != clean.shape:
             raise ValueError(f"Lafa noise must have shape {tuple(clean.shape)}, got {tuple(noise.shape)}.")
-        if t is None:
-            t = torch.rand(batch_size, length // flow.bd_size, device=device).repeat_interleave(flow.bd_size, dim=1)
+        noise = noise.to(clean.dtype)
 
         # Corrupt the answer positions; prompt and padding positions stay clean at time 1.
-        answer = labels != _IGNORE_INDEX
         time = t.unsqueeze(-1).to(clean.dtype)
-        noisy = torch.where(answer.unsqueeze(-1), (1 - time) * noise + time * clean, clean)
-        t = torch.where(answer, t, torch.ones_like(t))
+        noisy = torch.where(answer_mask.unsqueeze(-1), (1 - time) * noise + time * clean, clean)
+        t = torch.where(answer_mask, t, torch.ones_like(t))
         time_embedding = self.time_embed(torch.cat([torch.ones_like(t), t], dim=1))
         modulations = self._layer_modulations(time_embedding)
 
@@ -464,7 +438,7 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
                 probs = F.softmax(bootstrap_logits[:, length:].float(), dim=-1).to(clean.dtype)
                 previous = probs @ embed_tokens.weight
             noisy = noisy + sc_lin_a(noisy) + sc_lin_b(previous)
-            noisy = torch.where(answer.unsqueeze(-1), noisy, clean)
+            noisy = torch.where(answer_mask.unsqueeze(-1), noisy, clean)
 
         logits = self.backbone(
             torch.cat([clean, noisy], dim=1),
@@ -472,34 +446,9 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
             attention_mask=attention_mask,
             position_ids=position_ids,
         )
-        noisy_logits = logits[:, length:]
-
-        # The flow losses count only answer positions whose whole block is an answer.
-        flow_valid = self._full_block_mask(answer)
-        flow_weight = flow_valid.float()
-        cross_entropy = -F.log_softmax(noisy_logits.float(), dim=-1).gather(-1, labels.clamp(min=0).unsqueeze(-1))
-        flow_ce = (cross_entropy.squeeze(-1) * flow_weight).sum() / flow_weight.sum().clamp(min=1.0)
-        loss = flow.flow_ce_weight * flow_ce if flow.flow_ce_enable else 0.0 * flow_ce
-
-        ar = None
-        if flow.ar_loss:
-            next_tokens = F.pad(labels, (0, 1), value=_IGNORE_INDEX)[:, 1:]
-            clean_logits = logits[:, :length].float()
-            ar = F.cross_entropy(
-                clean_logits.reshape(-1, clean_logits.shape[-1]), next_tokens.reshape(-1), ignore_index=_IGNORE_INDEX
-            )
-            loss = loss + flow.ar_loss_weight * ar
-
-        denoise_mse = None
-        if flow.denoise_mse_weight > 0:
-            expected = F.softmax(noisy_logits, dim=-1) @ embed_tokens.weight
-            squared_error = ((expected - clean.to(expected.dtype)) ** 2).sum(dim=-1)
-            squared_error = torch.where(flow_valid, squared_error, torch.zeros_like(squared_error))
-            count = flow_valid.sum().clamp(min=1).to(squared_error.dtype)
-            denoise_mse = squared_error.sum().float() / count.float()
-            loss = loss + flow.denoise_mse_weight * denoise_mse
-
-        return LafaOutput(loss=loss, logits=logits, flow_ce_loss=flow_ce, ar_loss=ar, denoise_mse_loss=denoise_mse)
+        # The table is gathered only inside the forward under FSDP, so the expected embedding is taken here.
+        expected = F.softmax(logits[:, length:], dim=-1) @ embed_tokens.weight if expected_embeddings else None
+        return LafaOutput(logits=logits, clean_embeddings=clean, expected_embeddings=expected)
 
 
 ModelClass = LafaForCausalLM
