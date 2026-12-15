@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Provenance: adapted from large-flow-lms (https://github.com/pyther-hub/large-flow-lms) at tag ref-baseline, commit
+# Provenance: adapted from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
 #   src/lafa/time_warping.py (TimeWarping, lines 13-231)
 # Changes: t_min and t_max are fixed at 0 and 1, the only values src/lafa/flow_model.py passes (lines 306-331); the
@@ -100,7 +100,7 @@ class LafaTimeWarper:
         """Return the table in the original's ``time_warper.pt`` format, as a CPU copy."""
         return {"dist": "ema", "loss_ema": self.loss_ema.detach().to("cpu", copy=True)}
 
-    def load_state_dict(self, state: Mapping[str, object]) -> None:
+    def load_state_dict(self, state: Mapping[str, torch.Tensor | str]) -> None:
         """Load a table saved by this class or by the original.
 
         A per-position warper repeats a shared table for every position; a shared warper averages a per-position
