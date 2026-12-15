@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Provenance: the masking rules are adapted from large-flow-lms (https://github.com/pyther-hub/large-flow-lms) at tag
+# Provenance: the masking rules are adapted from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag
 # ref-baseline, commit 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
 #   src/lafa/attention.py (create_packed_attention_mask, lines 7-83, with block_causal and noisy_causal off)
 

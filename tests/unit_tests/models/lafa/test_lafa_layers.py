@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Provenance: fixtures/reference.npz and fixtures/reference.json hold one training forward of the original
-# FlowModelWrapper from large-flow-lms (https://github.com/pyther-hub/large-flow-lms) at tag ref-baseline, commit
+# FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen2. They were written by a
 # generator kept outside this repository (it imports the original code), with the settings, seeds and versions recorded
 # in reference.json. The checks mirror src/lafa/layers.py: TimestepEmbedder (lines 10-57), DiTAdaLN (lines 60-102)
