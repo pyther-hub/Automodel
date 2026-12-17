@@ -50,27 +50,63 @@ class EMAManager:
 
     use_distributed_checkpointing = True
 
-    def __init__(self, model: nn.Module, decay: float = 0.9999) -> None:
+    def __init__(
+        self,
+        model: nn.Module,
+        decay: float = 0.9999,
+        *,
+        shadow_dtype: torch.dtype | None = None,
+        start_step: int = 0,
+    ) -> None:
+        """Copy ``model``'s trainable parameters as the initial shadow.
+
+        The ``shadow_dtype`` and ``start_step`` options follow the EMA of the Lafa original, large-flow-lms
+        (https://github.com/lafa-gh/large-flow-lms, commit 40885e933dd2798e4589e57a8cf1883839c76f0f,
+        Apache License 2.0): the fp32 shadow of ``FlowModelWrapper.ema_initialize`` (src/lafa/flow_model.py lines
+        467-476) and the start step of ``EMACallback.on_step_end`` (src/lafa/callbacks.py lines 172-179).
+
+        Args:
+            model: The model; its parameters may be DTensors, whose shadows are DTensors with the same placements.
+            decay: Weight of the shadow in each update, in [0, 1].
+            shadow_dtype: Dtype of the shadow tensors; None keeps each parameter's dtype. A float32 shadow of a bf16
+                model accumulates updates that bf16 would round away.
+            start_step: Number of optimizer steps that must be completed before :meth:`update` takes effect.
+
+        Raises:
+            ValueError: If ``decay`` is outside [0, 1] or ``start_step`` is negative.
+        """
         if not 0.0 <= decay <= 1.0:
             raise ValueError(f"decay must be in [0, 1], got {decay}")
+        if start_step < 0:
+            raise ValueError(f"start_step must be >= 0, got {start_step}")
         self.decay = float(decay)
+        self.start_step = int(start_step)
         self._shadow: Dict[str, torch.Tensor] = {}
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
-            shadow = p.detach().clone()
+            shadow = p.detach().to(dtype=shadow_dtype or p.dtype, copy=True)
             shadow.requires_grad = False
             self._shadow[name] = shadow
 
     @torch.no_grad()
-    def update(self, model: nn.Module) -> None:
-        """Apply one EMA update step using ``model``'s current parameters."""
+    def update(self, model: nn.Module, completed_steps: int | None = None) -> None:
+        """Apply one EMA update step using ``model``'s current parameters.
+
+        Args:
+            model: The model whose trainable parameters the shadow tracks.
+            completed_steps: Optimizer steps completed including the one just taken. The update is skipped while it
+                is below ``start_step``, so ``start_step=N`` first updates after the N-th step, as the original does.
+                None always updates.
+        """
+        if completed_steps is not None and completed_steps < self.start_step:
+            return
         for name, p in model.named_parameters():
             if name not in self._shadow:
                 continue
             shadow = self._shadow[name]
-            # ema = decay * ema + (1 - decay) * p
-            shadow.mul_(self.decay).add_(p.detach(), alpha=1.0 - self.decay)
+            # ema = decay * ema + (1 - decay) * p, accumulated in the shadow's dtype
+            shadow.mul_(self.decay).add_(p.detach().to(dtype=shadow.dtype), alpha=1.0 - self.decay)
 
     def state_dict(self) -> Dict[str, torch.Tensor]:
         """Return the shadow tensors keyed by param name. Caller-owned copies."""

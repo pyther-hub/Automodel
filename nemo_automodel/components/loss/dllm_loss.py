@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Provenance: LafaLoss and lafa_flow_mask are adapted from large-flow-lms
-# (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
+# (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
 #   src/lafa/flow_model.py (_full_block_loss_mask lines 669-673, _denoising_squared_error lines 680-684,
 #     _warp_loss_per_token lines 686-690, and the losses of the training forward lines 1289-1326)

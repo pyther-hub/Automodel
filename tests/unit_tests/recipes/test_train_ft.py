@@ -1291,7 +1291,9 @@ def _patch_setup_minimals(monkeypatch, patch_fn):
 
     # Stub model/optimizer creation
     dummy_model = DummyModel()
-    dummy_opt = SimpleNamespace(param_groups=[{"lr": 0.01}], step=lambda: None, zero_grad=lambda: None)
+    dummy_opt = SimpleNamespace(
+        param_groups=[{"lr": 0.01}], defaults={"lr": 0.01}, step=lambda: None, zero_grad=lambda: None
+    )
     monkeypatch.setattr(
         "nemo_automodel.recipes.llm.train_ft.build_model",
         lambda *a, **k: dummy_model,
@@ -1438,7 +1440,9 @@ def test_setup_does_not_change_storage_dtype_for_non_kd_recipe(monkeypatch):
     cfg = _minimal_cfg_with_nvtx(nvtx_value=False, optimizer_target="torch.optim.AdamW")
 
     _patch_setup_minimals(monkeypatch, lambda *a, **k: None)
-    dummy_opt = SimpleNamespace(param_groups=[{"lr": 0.01}], step=lambda: None, zero_grad=lambda: None)
+    dummy_opt = SimpleNamespace(
+        param_groups=[{"lr": 0.01}], defaults={"lr": 0.01}, step=lambda: None, zero_grad=lambda: None
+    )
     optimizer_config = build_optimizer_config("torch.optim.AdamW", {"lr": 0.01})
     monkeypatch.setattr(optimizer_config, "build", lambda *a, **k: [dummy_opt])
     monkeypatch.setattr(
@@ -1450,6 +1454,32 @@ def test_setup_does_not_change_storage_dtype_for_non_kd_recipe(monkeypatch):
     trainer.setup()
 
     assert not hasattr(cfg.model, "torch_dtype")
+
+
+def _setup_with_lr_mult_group(monkeypatch, *, with_lr_scheduler: bool) -> None:
+    """Run ``setup()`` on a real AdamW whose second group has ``lr_mult=5`` at the base lr, as overrides build it."""
+    cfg = _minimal_cfg_with_nvtx(nvtx_value=False)
+    if with_lr_scheduler:
+        cfg.lr_scheduler = ConfigNode({"lr_decay_style": "constant", "lr_warmup_steps": 0})
+    _patch_setup_minimals(monkeypatch, lambda *a, **k: None)
+    backbone, scaled = torch.nn.Parameter(torch.zeros(1)), torch.nn.Parameter(torch.zeros(1))
+    optimizer = torch.optim.AdamW([{"params": [backbone]}, {"params": [scaled], "lr_mult": 5.0}], lr=0.01)
+    monkeypatch.setattr(
+        "nemo_automodel.recipes._typed_config.RecipeConfig.optimizer",
+        property(lambda self: SimpleNamespace(build=lambda *a, **k: [optimizer])),
+    )
+
+    TrainFinetuneRecipeForNextTokenPrediction(cfg).setup()
+
+
+def test_setup_rejects_lr_mult_group_without_lr_scheduler(monkeypatch):
+    """Without an lr_scheduler section nothing multiplies ``lr_mult`` in, so the 5x group would train at 1x."""
+    with pytest.raises(ValueError, match=r"param group 1 sets lr_mult=5\.0"):
+        _setup_with_lr_mult_group(monkeypatch, with_lr_scheduler=False)
+
+
+def test_setup_accepts_lr_mult_group_with_lr_scheduler(monkeypatch):
+    _setup_with_lr_mult_group(monkeypatch, with_lr_scheduler=True)
 
 
 def test_freeze_config_applies_before_optimizer_build(monkeypatch):
@@ -1480,7 +1510,11 @@ def test_freeze_config_applies_before_optimizer_build(monkeypatch):
         trainable_at_optimizer_build.extend(
             name for name, parameter in model.named_parameters() if parameter.requires_grad
         )
-        return [SimpleNamespace(param_groups=[{"lr": 0.01}], step=lambda: None, zero_grad=lambda: None)]
+        return [
+            SimpleNamespace(
+                param_groups=[{"lr": 0.01}], defaults={"lr": 0.01}, step=lambda: None, zero_grad=lambda: None
+            )
+        ]
 
     monkeypatch.setattr("nemo_automodel.recipes.llm.train_ft.build_model", _build_model)
     monkeypatch.setattr(
@@ -1519,7 +1553,9 @@ def test_nvtx_true_pipeline_patches_all_parts(monkeypatch):
         )
 
     def _build_optimizer_stub(*args, **kwargs):
-        dummy_opt = SimpleNamespace(param_groups=[{"lr": 0.01}], step=lambda: None, zero_grad=lambda: None)
+        dummy_opt = SimpleNamespace(
+            param_groups=[{"lr": 0.01}], defaults={"lr": 0.01}, step=lambda: None, zero_grad=lambda: None
+        )
         return [dummy_opt]
 
     # Override the default stubs to return a pipeline-wrapped model

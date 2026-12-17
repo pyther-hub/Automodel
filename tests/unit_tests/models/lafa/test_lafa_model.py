@@ -13,8 +13,8 @@
 # limitations under the License.
 #
 # Provenance: fixtures/reference.npz and fixtures/reference_self_cond.npz (with their .json metadata) hold training
-# forwards of the original FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag
-# ref-baseline, commit 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen2: one at
+# forwards of the original FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at
+# commit 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen2: one at
 # step 0 without self-conditioning, one at step 1 with it. They were written by a generator kept outside this
 # repository (it imports the original code), with the settings, seeds and versions recorded in the .json files. The
 # checks mirror src/lafa/flow_model.py (_prepare_flow_input lines 601-667, the self-conditioning pass lines 868-917,
@@ -38,6 +38,8 @@ from nemo_automodel.components.loss.dllm_loss import LafaLoss, LafaLossOutput, l
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
+
+pytestmark = pytest.mark.cpu_only
 
 FIXTURES = Path(__file__).with_name("fixtures")
 REFERENCE = np.load(FIXTURES / "reference.npz", allow_pickle=False)
@@ -298,7 +300,9 @@ def test_registry_resolves_lafa():
     ("change", "message"),
     [
         pytest.param({"input_ids": torch.zeros(2, 6, dtype=torch.long)}, "answer_mask must be", id="answer-mask-shape"),
-        pytest.param({"answer_mask": torch.ones(2, 16, dtype=torch.long)}, "answer_mask must be", id="answer-mask-dtype"),
+        pytest.param(
+            {"answer_mask": torch.ones(2, 16, dtype=torch.long)}, "answer_mask must be", id="answer-mask-dtype"
+        ),
         pytest.param(
             {"input_ids": torch.ones(2, 6, dtype=torch.long), "answer_mask": torch.ones(2, 6, dtype=torch.bool)},
             "multiple of bd_size",

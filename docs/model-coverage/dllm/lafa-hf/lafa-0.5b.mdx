@@ -12,8 +12,37 @@ Lafa trains through `LafaSFTRecipe` with the `lafa` dLLM mode:
 
 - Set `recipe: LafaSFTRecipe` and `dllm.mode: lafa`.
 - Train with FSDP2 (`distributed.strategy: fsdp2`) and without context parallelism.
-- The `dllm` section holds the training settings: `flow_ce_weight`, `flow_ce_enable`, `ar_loss`, `ar_loss_weight`, `denoise_mse_weight`, `sc_drop_rate`, `time_warp_start_step`, `warp_uniform_est`, `warp_est_every` and `warp_est_samples`. Each defaults to the original's value, and setup logs a warning for every key that differs from the checkpoint's `flow_config`.
-- The recipe keeps the time warper's state with the checkpoint, so a resumed run continues from the same time distribution.
+- The `dllm` section holds the training settings: `flow_ce_weight`, `flow_ce_enable`, `ar_loss`, `ar_loss_weight`, `denoise_mse_weight`, `sc_drop_rate`, `time_warp_start_step`, `warp_uniform_est`, `warp_est_every`, `warp_est_samples`, `embed_norm_project`, `ema_decay` and `ema_start_step`. A key left out takes the default of the original's FlowModelWrapper, not the checkpoint's `flow_config`; setup logs a warning for every key that differs from the checkpoint's `flow_config`.
+- With `embed_norm_project: true`, the recipe rescales every row of the token embedding to its pre-training norm after each optimizer step, as the original does. The norms live in the checkpoint's `_embed_init_norm` buffer. A checkpoint whose buffer is all zero, such as a converted autoregressive model, takes them from its weights when training starts.
+- With `ema_decay` above 0, the recipe keeps an fp32 moving average of the trainable parameters, as the original does, and starts updating it once `ema_start_step` optimizer steps are done. The average is saved with each checkpoint in its `ema/` directory. A run resumed from a checkpoint without `ema/` raises an error; the original would restart the average from the resumed weights. `ema_start_step` is a training-script argument in the original, so a checkpoint's `flow_config` does not hold it.
+- A checkpoint whose `flow_config` sets `freeze_embed` or `freeze_lm_head` to true is rejected, because the recipe does not freeze them. Set both to false, and use `freeze_config` to freeze parameters.
+- The recipe keeps the time warper's state with the checkpoint, so a resumed run continues from the same time distribution. With the same number of ranks, a resumed run reproduces the uninterrupted run.
+- Each loss is divided by the optimizer step's global token count: flow and denoise losses by the flow tokens, the AR loss by the AR targets, summed over micro-batches and data-parallel ranks. The original averages per-micro-batch means, which divides by the gradient-accumulation steps and averages the ranks. The two agree only with one micro-batch per step on one rank. With micro-batches of 100 and 300 tokens, the original weights each token 1/200 and 1/600, and the recipe weights every token 1/400. A run therefore sees the same loss and gradients whatever the number of ranks and accumulation steps.
+
+The original's `lafa_0.5b.json` preset trains the adaLN, the time embedding and the self-conditioning layers at five times the base learning rate (`adaln_lr_mult: 5.0`). That is a training-script argument, not a `flow_config` setting, so a checkpoint does not record it. Express it with a parameter-group override. The override scales the scheduled learning rate, so the recipe rejects it when the config has no `lr_scheduler` section. A run started without the override cannot resume with it, because the optimizer's parameter groups differ. The preset also sets `weight_decay: 0.0`; AdamW defaults to 0.01, so set it explicitly.
+
+```yaml
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 1.0e-4
+  weight_decay: 0.0
+  param_group_overrides:
+    - pattern: '^(adaln_layers|time_embed|sc_lin_a|sc_lin_b)\.'
+      lr_mult: 5.0
+
+lr_scheduler:
+  lr_decay_style: constant
+  lr_warmup_steps: 0
+```
+
+To publish a trained checkpoint in the release layout, export its final checkpoint. The checkpoint needs `model/consolidated` (the final checkpoint has it by default; otherwise run `tools/offline_hf_consolidation.py`), `ema/` and `time_warper.pt`:
+
+```bash
+uv run python -m nemo_automodel.components.models.lafa.export \
+  --checkpoint <checkpoint_dir> --output <export_dir> --dtype bfloat16
+```
+
+The export folder holds the EMA weights (`weight_variant: ema`) and, in `raw/`, the training weights (`weight_variant: raw`), each with `config.json`, safetensors in the original key names including `_embed_init_norm`, `time_warper.pt` and the tokenizer files. `config.json` sets `freeze_embed` and `freeze_lm_head` to false and `time_warp_init_path` to null, and carries the sha256 of the source weights and EMA. `export_manifest.json` lists every file with its size and sha256. The authors' modeling files are not copied, so the release's `auto_map` loads once you add them to the folder.
 
 To start from an autoregressive checkpoint instead of a released Lafa one, convert it first. The converted model predicts exactly as the base model until it is trained:
 

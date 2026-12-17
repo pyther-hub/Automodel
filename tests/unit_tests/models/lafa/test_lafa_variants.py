@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Provenance: fixtures/reference_qwen3_shared.npz (with its .json metadata) holds one training forward of the original
-# FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
+# FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen3 under the config/lafa_8b.json
 # flow settings (one adaLN shared by every layer, src/lafa/flow_model.py lines 168-195). It was written by a generator
 # kept outside this repository (it imports the original code), with the settings, seeds and versions recorded in the
@@ -37,6 +37,8 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.layers import LafaDecoderLayer, LafaQwen3DecoderLayer
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
+
+pytestmark = pytest.mark.cpu_only
 
 FIXTURES = Path(__file__).with_name("fixtures")
 RELEASED = FIXTURES / "released"

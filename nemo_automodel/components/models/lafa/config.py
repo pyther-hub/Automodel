@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Provenance: the field names, defaults and accepted values are adapted from large-flow-lms
-# (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
+# (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
 #   src/lafa/configuration_lafa.py (LafaConfig fields and checks)
 #   src/lafa/flow_model.py (FlowModelWrapper.__init__ settings, defaults and checks, lines 23-142; the logit_shift
@@ -192,7 +192,7 @@ class LafaConfig(PreTrainedConfig):
             raise ValueError("Lafa `flow_config.two_time` needs `distill_second_time_bias`.")
         # TODO(lafa-authors): the original also supports a block-causal clean half (`block_causal`), a causal noisy
         # block (`noisy_causal`), a denoising target shifted by one (`logit_shift`) and the self-conditioning modes
-        # concat, simple, mlp and scale. No preset at ref-baseline turns them on, and scripts/export_hf.py exports
+        # concat, simple, mlp and scale. No preset at that commit turns them on, and scripts/export_hf.py exports
         # only residual self-conditioning. Reject them until the large-flow-lms authors confirm whether NeMo has to
         # support them, so a checkpoint never silently gets the default behaviour instead.
         for name, value in (("block_causal", flow.block_causal), ("noisy_causal", flow.noisy_causal)):

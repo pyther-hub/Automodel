@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Provenance: adapted from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
+# Provenance: adapted from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
 #   src/lafa/time_warping.py (TimeWarping, lines 13-231)
 # Changes: t_min and t_max are fixed at 0 and 1, the only values src/lafa/flow_model.py passes (lines 306-331); the

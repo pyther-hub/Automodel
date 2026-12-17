@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Provenance: the adaptation of an autoregressive checkpoint is adapted from large-flow-lms
-# (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
+# (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
 #   train_flow.py (_load_backbone_and_tokenizer, lines 308-345: the backbone is loaded and lm_head is untied as a
 #     clone of the input embedding)
@@ -58,7 +58,7 @@ __all__ = ["convert_qwen_to_lafa"]
 FlowSettingValue = str | int | float | bool | None
 
 # The tokenizer files a Qwen checkpoint carries; those present are copied, so the Lafa checkpoint is self-contained.
-_TOKENIZER_FILES = (
+TOKENIZER_FILES = (
     "tokenizer.json",
     "tokenizer_config.json",
     "vocab.json",
@@ -102,7 +102,7 @@ def convert_qwen_to_lafa(
             f"Lafa converts {sorted(LAFA_BACKBONE_MODEL_TYPES)} checkpoints, got model_type "
             f"{backbone_config.model_type!r} in {source_dir}."
         )
-    weights = _load_weights(source_dir)
+    weights = load_safetensors_weights(source_dir)
     if _EMBEDDING_KEY not in weights:
         raise ValueError(f"{source_dir} has no {_EMBEDDING_KEY!r}.")
     embedding = weights[_EMBEDDING_KEY]
@@ -142,13 +142,13 @@ def convert_qwen_to_lafa(
         metadata={"format": "pt"},
     )
     config.save_pretrained(output_dir)
-    for name in _TOKENIZER_FILES:
+    for name in TOKENIZER_FILES:
         if (source_dir / name).is_file():
             shutil.copyfile(source_dir / name, output_dir / name)
     return config
 
 
-def _load_weights(source_dir: Path) -> dict[str, torch.Tensor]:
+def load_safetensors_weights(source_dir: Path) -> dict[str, torch.Tensor]:
     """Read every ``*.safetensors`` shard of a checkpoint into one state dict.
 
     Raises:

@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Provenance: the time embedder, the adaLN modulation and the modulated decoder layer are adapted from large-flow-lms
-# (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
+# (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
 #   src/lafa/layers.py (TimestepEmbedder lines 10-57, DiTAdaLN lines 60-102, DiTAdaLN.patch_layer lines 104-182, which
 #     patches Qwen2 and Qwen3 decoder layers alike)

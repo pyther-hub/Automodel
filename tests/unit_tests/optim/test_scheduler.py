@@ -19,7 +19,8 @@ import pytest
 import torch
 from torch.optim import Adam
 
-from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
+from nemo_automodel.components.optim.optimizer import AdamWConfig, ParamGroupOverride
+from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler, require_scheduler_for_group_multipliers
 
 
 @pytest.fixture
@@ -1367,3 +1368,110 @@ def test_load_state_dict_backward_compatible_without_wsd_or_init_lr_keys():
     resumed = _cosine_scheduler(opt_resumed)
     resumed.load_state_dict(legacy_sd)
     assert opt_resumed.param_groups[0]["lr"] == pytest.approx(opt.param_groups[0]["lr"])
+
+
+class _TwoPartModel(torch.nn.Module):
+    """A model whose ``router`` weight a name pattern can pick out from ``body``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.body = torch.nn.Linear(4, 4)
+        self.router = torch.nn.Linear(4, 2)
+
+
+def _build_adamw_with_overrides(*overrides: ParamGroupOverride) -> torch.optim.Optimizer:
+    """Build AdamW through the production ``param_group_overrides`` path, with ``lr=0.01``, ``weight_decay=0.1``."""
+    config = AdamWConfig(lr=0.01, weight_decay=0.1, param_group_overrides=list(overrides))
+    (optimizer,) = config.build(_TwoPartModel())
+    return optimizer
+
+
+def test_group_multipliers_without_scheduler_are_rejected():
+    """The 5x group that ``param_group_overrides`` builds keeps the base lr, so no scheduler means 1x: reject it."""
+    optimizer = _build_adamw_with_overrides(ParamGroupOverride(pattern=r"^router\.", lr_mult=5.0))
+
+    with pytest.raises(ValueError, match=r"param group 1 sets lr_mult=5\.0.*no lr_scheduler"):
+        require_scheduler_for_group_multipliers([optimizer])
+
+
+def test_weight_decay_multiplier_without_scheduler_is_rejected():
+    optimizer = _build_adamw_with_overrides(ParamGroupOverride(pattern=r"^router\.", wd_mult=0.0))
+
+    with pytest.raises(ValueError, match=r"wd_mult=0\.0.*weight_decay=0\.1"):
+        require_scheduler_for_group_multipliers([optimizer])
+
+
+def test_second_optimizer_is_checked_and_named_in_the_error():
+    clean = _build_adamw_with_overrides()
+    scaled = _build_adamw_with_overrides(ParamGroupOverride(pattern=r"^router\.", lr_mult=2.0))
+
+    with pytest.raises(ValueError, match="Optimizer 1, param group 1"):
+        require_scheduler_for_group_multipliers([clean, scaled])
+
+
+def test_group_multipliers_with_a_scheduler_reach_the_group_lr():
+    """Building the scheduler is what makes the rejected configuration valid: the group then trains at 5x."""
+    optimizer = _build_adamw_with_overrides(ParamGroupOverride(pattern=r"^router\.", lr_mult=5.0))
+    OptimizerParamScheduler(
+        optimizer=optimizer,
+        init_lr=0.01,
+        max_lr=0.01,
+        min_lr=0.01,
+        lr_warmup_steps=0,
+        lr_decay_steps=10,
+        lr_decay_style="constant",
+        start_wd=0.1,
+        end_wd=0.1,
+        wd_incr_steps=10,
+        wd_incr_style="constant",
+    )
+
+    assert [group["lr"] for group in optimizer.param_groups] == pytest.approx([0.01, 0.05])
+    # What the guard rejects without a scheduler is exactly this gap between the stored lr and lr_mult * base.
+    assert optimizer.param_groups[1]["lr_mult"] == 5.0
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param([], id="no_overrides"),
+        pytest.param([ParamGroupOverride(pattern=r"^router\.")], id="unit_multipliers"),
+    ],
+)
+def test_unit_or_absent_group_multipliers_pass_without_scheduler(overrides):
+    """Shipped Nemotron recipes set ``lr_mult: 1`` and ``wd_mult: 1`` with no scheduler; that must keep working."""
+    optimizer = _build_adamw_with_overrides(*overrides)
+
+    require_scheduler_for_group_multipliers([optimizer])
+
+
+def test_prescaled_group_passes_without_scheduler():
+    """Dion-family groups hold the scaled lr and weight_decay already, so ``lr_mult`` needs no scheduler."""
+    model = _TwoPartModel()
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": list(model.body.parameters())},
+            {
+                "params": list(model.router.parameters()),
+                "lr": 0.005,
+                "lr_mult": 0.5,
+                "weight_decay": 0.0,
+                "wd_mult": 0.0,
+            },
+        ],
+        lr=0.01,
+        weight_decay=0.1,
+    )
+
+    require_scheduler_for_group_multipliers([optimizer])
+
+
+def test_group_with_its_own_lr_but_no_multiplier_passes_without_scheduler():
+    """A Dion scalar group has its own lr and no ``lr_mult`` key; it is not a multiplier and is never checked."""
+    model = _TwoPartModel()
+    optimizer = torch.optim.AdamW(
+        [{"params": list(model.body.parameters())}, {"params": list(model.router.parameters()), "lr": 0.002}],
+        lr=0.01,
+    )
+
+    require_scheduler_for_group_multipliers([optimizer])

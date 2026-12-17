@@ -32,6 +32,8 @@ from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.convert import convert_qwen_to_lafa, main
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
 
+pytestmark = pytest.mark.cpu_only
+
 RELEASED = Path(__file__).with_name("fixtures") / "released"
 RELEASED_FLOW = json.loads((RELEASED / "lafa-0.5B" / "config.json").read_text())["flow_config"]
 RELEASED_TENSORS = json.loads((RELEASED / "released_layouts.json").read_text())["lafa-hf/lafa-0.5B"]["tensors"]

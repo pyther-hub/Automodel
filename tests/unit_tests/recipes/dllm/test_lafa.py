@@ -14,7 +14,7 @@
 #
 # Provenance: the parity tests use fixtures/reference.npz and fixtures/reference_self_cond.npz of
 # tests/unit_tests/models/lafa: training forwards of the original FlowModelWrapper from large-flow-lms
-# (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit 40885e933dd2798e4589e57a8cf1883839c76f0f,
+# (https://github.com/lafa-gh/large-flow-lms) at commit 40885e933dd2798e4589e57a8cf1883839c76f0f,
 # Apache License 2.0, at global steps 0 and 1 (see that directory's tests). The checks mirror src/lafa/flow_model.py
 # (the time draws of _prepare_flow_input lines 614-628, _use_self_cond_this_step lines 854-866).
 
@@ -37,7 +37,10 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig, LafaFlowSettings
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
 from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
+from nemo_automodel.components.training.ema import EMAManager
+from nemo_automodel.recipes.base_recipe import BaseRecipe
 from nemo_automodel.recipes.dllm.strategy import (
+    LafaEMASettings,
     LafaFlowDraw,
     LafaLossSums,
     LafaStrategy,
@@ -46,6 +49,8 @@ from nemo_automodel.recipes.dllm.strategy import (
 )
 from nemo_automodel.recipes.dllm.train_ft import DiffusionLMSFTRecipe
 from nemo_automodel.recipes.dllm.train_lafa import LafaSFTRecipe
+
+pytestmark = pytest.mark.cpu_only
 
 FIXTURES = Path(__file__).parents[2] / "models" / "lafa" / "fixtures"
 REFERENCE = np.load(FIXTURES / "reference.npz", allow_pickle=False)
@@ -69,6 +74,8 @@ DLLM_CFG = {
         "warp_uniform_est",
         "warp_est_every",
         "warp_est_samples",
+        "embed_norm_project",
+        "ema_decay",
     )
 }
 
@@ -427,9 +434,13 @@ def test_validation_does_not_self_condition_or_record_components():
         recipe.dllm_strategy.take_loss_sums()
 
 
-def _bare_recipe(model: torch.nn.Module) -> LafaSFTRecipe:
-    """Return a LafaSFTRecipe holding only what ``load_checkpoint`` reads, without running its setup."""
+def _bare_recipe(model: torch.nn.Module, dllm: dict[str, object] | None = None) -> LafaSFTRecipe:
+    """Return a LafaSFTRecipe holding only what ``load_checkpoint`` reads, without running its setup.
+
+    ``dllm`` is the config's ``dllm`` section; None leaves the section out.
+    """
     recipe = LafaSFTRecipe.__new__(LafaSFTRecipe)
+    recipe.cfg = SimpleNamespace(get=lambda key, default=None: dllm if key == "dllm" and dllm is not None else default)
     recipe.model_parts = [model]
     recipe.dist_env = SimpleNamespace(device=torch.device("cpu"))
     return recipe
@@ -453,9 +464,265 @@ def test_recipe_builds_the_time_warper_before_the_checkpoint_loads(monkeypatch):
     assert "time_warper" in recipe.__dict__["__state_tracked"]
 
 
+def test_recipe_builds_the_ema_before_the_checkpoint_loads(monkeypatch):
+    seen = []
+    monkeypatch.setattr(DiffusionLMSFTRecipe, "load_checkpoint", lambda self, restore_from=None: seen.append(self.ema))
+    model = _model(REFERENCE).to(torch.bfloat16)
+    recipe = _bare_recipe(model, {"ema_decay": 0.9, "ema_start_step": 5})
+
+    recipe.load_checkpoint()
+
+    (ema,) = seen
+    assert ema is recipe.ema and (ema.decay, ema.start_step) == (0.9, 5)
+    trainable = {name for name, p in model.named_parameters() if p.requires_grad}
+    assert set(ema.state_dict()) == trainable
+    assert {t.dtype for t in ema.state_dict().values()} == {torch.float32}
+    # Tracked state: every checkpoint saves it, as ema/ through DCP, and a resumed run loads it back.
+    assert "ema" in recipe.__dict__["__state_tracked"]
+
+
+@pytest.mark.parametrize("dllm", [None, {}, {"ema_decay": 0.0}], ids=["no-section", "no-key", "zero"])
+def test_recipe_has_no_ema_when_decay_is_not_positive(monkeypatch, dllm):
+    monkeypatch.setattr(DiffusionLMSFTRecipe, "load_checkpoint", lambda self, restore_from=None: None)
+    recipe = _bare_recipe(_model(REFERENCE), dllm)
+
+    recipe.load_checkpoint()
+
+    assert recipe.ema is None
+
+
+def test_resume_without_an_ema_directory_raises(monkeypatch, tmp_path):
+    monkeypatch.setattr(BaseRecipe, "_load_checkpoint_tracked_state", lambda self, ckpt_dir: ("loaded", ckpt_dir))
+    recipe = _bare_recipe(_model(REFERENCE), {"ema_decay": 0.9})
+    monkeypatch.setattr(DiffusionLMSFTRecipe, "load_checkpoint", lambda self, restore_from=None: None)
+    recipe.load_checkpoint()
+
+    with pytest.raises(RuntimeError, match="no ema/ directory"):
+        recipe._load_checkpoint_tracked_state(str(tmp_path))
+
+    (tmp_path / "ema").mkdir()
+    assert recipe._load_checkpoint_tracked_state(str(tmp_path)) == ("loaded", str(tmp_path))
+
+
+def test_resume_without_ema_does_not_need_an_ema_directory(monkeypatch, tmp_path):
+    monkeypatch.setattr(BaseRecipe, "_load_checkpoint_tracked_state", lambda self, ckpt_dir: ("loaded", ckpt_dir))
+    recipe = LafaSFTRecipe.__new__(LafaSFTRecipe)
+
+    assert recipe._load_checkpoint_tracked_state(str(tmp_path)) == ("loaded", str(tmp_path))
+
+
+def _step_updating_the_ema(
+    monkeypatch, *, step: int, start_step: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run the recipe's step 0-based ``step``, whose optimizer step moves every embedding row, with projection and EMA.
+
+    Returns the shadow of the embedding before the step, the embedding after the step (projected), and the shadow after.
+    """
+    model = _model(REFERENCE)
+    weight = model.get_input_embeddings().weight
+    name = "backbone.model.embed_tokens.weight"
+
+    def parent_step(self, batches, max_grad_norm=None):
+        with torch.no_grad():
+            weight.mul_(torch.linspace(0.5, 2.0, weight.size(0)).unsqueeze(-1))
+        return MetricsSample(step=step, epoch=0, metrics={})
+
+    monkeypatch.setattr(DiffusionLMSFTRecipe, "_run_train_optim_step", parent_step)
+    monkeypatch.setattr(
+        LafaStrategy,
+        "take_loss_sums",
+        lambda self: LafaLossSums(flow_ce_loss=torch.tensor(1.0), ar_loss=None, denoise_mse_loss=None),
+    )
+    recipe = LafaSFTRecipe.__new__(LafaSFTRecipe)
+    recipe.model_parts = [model]
+    recipe.step_scheduler = SimpleNamespace(step=step)
+    recipe.dllm_strategy = LafaStrategy()
+    recipe.dllm_strategy.create_loss_fn({"embed_norm_project": True})
+    model.embed_init_norm.copy_(weight.detach().norm(dim=-1, keepdim=True))
+    recipe.ema = EMAManager(model, 0.5, shadow_dtype=torch.float32, start_step=start_step)
+    before = recipe.ema.state_dict()[name]
+
+    recipe._run_train_optim_step([])
+
+    return before, weight.detach().clone(), recipe.ema.state_dict()[name]
+
+
+def test_ema_averages_the_projected_weights(monkeypatch):
+    before, projected, after = _step_updating_the_ema(monkeypatch, step=0, start_step=0)
+
+    # The rows were rescaled by 0.5..2.0, then projected back to their norms: the EMA must see the projected rows.
+    assert not torch.equal(projected, before)
+    torch.testing.assert_close(after, 0.5 * before + 0.5 * projected, atol=1e-6, rtol=0.0)
+
+
+@pytest.mark.parametrize(("step", "start_step", "updates"), [(0, 3, False), (1, 3, False), (2, 3, True), (0, 1, True)])
+def test_ema_updates_once_start_step_steps_are_done(monkeypatch, step, start_step, updates):
+    before, _, after = _step_updating_the_ema(monkeypatch, step=step, start_step=start_step)
+
+    assert torch.equal(after, before) is (not updates)
+
+
+def test_ema_settings_default_to_the_originals_and_read_the_dllm_section():
+    assert LafaEMASettings.from_section({}) == LafaEMASettings(decay=0.0, start_step=0)
+    assert LafaEMASettings.from_section({"ema_decay": 0.999, "ema_start_step": 500}) == LafaEMASettings(0.999, 500)
+
+
+def test_ema_decay_that_differs_from_the_checkpoint_is_reported_but_the_start_step_is_not(caplog):
+    with caplog.at_level(logging.WARNING, logger="nemo_automodel.recipes.dllm.strategy"):
+        _recipe(_model(REFERENCE), step=0, dllm_cfg={**DLLM_CFG, "ema_decay": 0.5, "ema_start_step": 7})
+
+    (record,) = caplog.records
+    message = record.getMessage()
+    assert f"ema_decay: dllm 0.5, checkpoint {FLOW['ema_decay']!r}" in message
+    assert "ema_start_step" not in message
+
+
 def test_recipe_rejects_a_model_that_is_not_lafa():
     with pytest.raises(ValueError, match="LafaForCausalLM"):
         _bare_recipe(torch.nn.Linear(2, 2)).load_checkpoint()
+
+
+def _recipe_after_checkpoint_load(
+    monkeypatch,
+    model: LafaForCausalLM,
+    *,
+    embed_norm_project: bool,
+    loaded_weight: torch.Tensor,
+    loaded_norms: torch.Tensor,
+) -> LafaSFTRecipe:
+    """Run LafaSFTRecipe.setup on ``model`` with a parent setup that ends by loading a checkpoint into it.
+
+    The checkpoint holds ``loaded_weight`` for the embedding and ``loaded_norms`` for the norm buffer.
+    """
+
+    def parent_setup(self: DiffusionLMSFTRecipe) -> None:
+        self.dllm_mode = "lafa"
+        self.dllm_strategy = LafaStrategy()
+        self.dllm_strategy.create_loss_fn({"embed_norm_project": embed_norm_project})
+        self.model_parts = [model]
+        self.cfg = SimpleNamespace(get=lambda key, default=None: default)
+        with torch.no_grad():
+            model.get_input_embeddings().weight.copy_(loaded_weight)
+            model.embed_init_norm.copy_(loaded_norms)
+
+    monkeypatch.setattr(DiffusionLMSFTRecipe, "setup", parent_setup)
+    recipe = LafaSFTRecipe.__new__(LafaSFTRecipe)
+    recipe.setup()
+    return recipe
+
+
+def _loaded_embedding(model: LafaForCausalLM) -> torch.Tensor:
+    """A checkpoint's embedding: the model's rows scaled by a different factor per row, so its norms differ."""
+    weight = model.get_input_embeddings().weight.detach()
+    return weight * torch.linspace(0.5, 2.0, weight.size(0)).unsqueeze(-1)
+
+
+def test_setup_captures_the_norms_of_the_resumed_weights(monkeypatch):
+    model = _model(REFERENCE)
+    initial_norms = model.get_input_embeddings().weight.detach().norm(dim=-1)
+    loaded = _loaded_embedding(model)
+
+    _recipe_after_checkpoint_load(
+        monkeypatch,
+        model,
+        embed_norm_project=True,
+        loaded_weight=loaded,
+        loaded_norms=torch.zeros_like(model.embed_init_norm),
+    )
+
+    torch.testing.assert_close(model.embed_init_norm[:, 0], loaded.norm(dim=-1), atol=1e-5, rtol=0.0)
+    assert (model.embed_init_norm[:, 0] - initial_norms).abs().max() > 0.01, "captured before the checkpoint loaded"
+
+
+def test_setup_keeps_the_norms_a_checkpoint_holds(monkeypatch):
+    model = _model(REFERENCE)
+    sentinel = torch.full_like(model.embed_init_norm, 7.0)
+
+    _recipe_after_checkpoint_load(
+        monkeypatch, model, embed_norm_project=True, loaded_weight=_loaded_embedding(model), loaded_norms=sentinel
+    )
+
+    torch.testing.assert_close(model.embed_init_norm, sentinel)
+
+
+def test_setup_captures_nothing_without_embed_norm_project(monkeypatch):
+    model = _model(REFERENCE)
+
+    _recipe_after_checkpoint_load(
+        monkeypatch,
+        model,
+        embed_norm_project=False,
+        loaded_weight=_loaded_embedding(model),
+        loaded_norms=torch.zeros_like(model.embed_init_norm),
+    )
+
+    assert not model.embed_init_norm.any()
+
+
+def _step_with_drifting_optimizer(monkeypatch, *, embed_norm_project: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run the recipe's step on a model whose captured norms exist and whose optimizer step moves every row.
+
+    Returns the captured row norms and the embedding's row norms when the step returns.
+    """
+    model = _model(REFERENCE)
+    weight = model.get_input_embeddings().weight
+
+    def parent_step(self, batches, max_grad_norm=None):
+        with torch.no_grad():
+            weight.mul_(torch.linspace(0.5, 2.0, weight.size(0)).unsqueeze(-1))
+        return MetricsSample(step=3, epoch=0, metrics={})
+
+    monkeypatch.setattr(DiffusionLMSFTRecipe, "_run_train_optim_step", parent_step)
+    monkeypatch.setattr(
+        LafaStrategy,
+        "take_loss_sums",
+        lambda self: LafaLossSums(flow_ce_loss=torch.tensor(1.0), ar_loss=None, denoise_mse_loss=None),
+    )
+    recipe = LafaSFTRecipe.__new__(LafaSFTRecipe)
+    recipe.model_parts = [model]
+    recipe.dllm_strategy = LafaStrategy()
+    recipe.dllm_strategy.create_loss_fn({"embed_norm_project": embed_norm_project})
+    captured = weight.detach().norm(dim=-1)
+    model.embed_init_norm.copy_(captured.unsqueeze(-1))
+
+    recipe._run_train_optim_step([])
+
+    return captured, weight.detach().norm(dim=-1)
+
+
+def test_step_restores_the_norms_after_the_optimizer_step(monkeypatch):
+    captured, after = _step_with_drifting_optimizer(monkeypatch, embed_norm_project=True)
+
+    torch.testing.assert_close(after, captured, atol=1e-5, rtol=0.0)
+
+
+def test_step_leaves_the_embedding_alone_without_embed_norm_project(monkeypatch):
+    captured, after = _step_with_drifting_optimizer(monkeypatch, embed_norm_project=False)
+
+    assert (after - captured).abs().max() > 0.1
+
+
+def test_embed_norm_project_comes_from_the_dllm_section_and_defaults_to_the_originals():
+    strategy = LafaStrategy()
+
+    strategy.create_loss_fn({})
+    assert strategy.embed_norm_project is LafaFlowSettings().embed_norm_project is False
+    strategy.create_loss_fn({"embed_norm_project": True})
+    assert strategy.embed_norm_project is True
+
+
+def test_embed_norm_project_that_differs_from_the_checkpoint_is_reported(caplog):
+    with caplog.at_level(logging.WARNING, logger="nemo_automodel.recipes.dllm.strategy"):
+        _recipe(_model(REFERENCE), step=0, dllm_cfg={**DLLM_CFG, "embed_norm_project": False})
+
+    (record,) = caplog.records
+    assert "embed_norm_project: dllm False, checkpoint True" in record.getMessage()
+
+
+@pytest.mark.parametrize("flag", ["freeze_embed", "freeze_lm_head"])
+def test_setup_rejects_a_frozen_embedding_or_head(flag):
+    with pytest.raises(ValueError, match="freeze_embed.*freeze_lm_head.*not supported"):
+        _recipe(_model(REFERENCE, **{flag: True}), step=0)
 
 
 def test_recipe_requires_lafa_mode(monkeypatch):
@@ -475,6 +742,8 @@ def test_recipe_adds_the_loss_components_to_the_step_metrics(monkeypatch):
         "_run_train_optim_step",
         lambda self, batches, max_grad_norm=None: MetricsSample(step=3, epoch=0, metrics={"loss": 2.5}),
     )
+    # The post-step work (reshard, projection, EMA) has its own tests.
+    monkeypatch.setattr(LafaSFTRecipe, "_finish_optimizer_step", lambda self, strategy: None)
     recipe = LafaSFTRecipe.__new__(LafaSFTRecipe)
     recipe.dllm_strategy = LafaStrategy()
     # Two micro-batches' components, summed by the strategy; the AR loss is off.
@@ -564,6 +833,51 @@ def _spy_on_warper_updates(recipe: SimpleNamespace) -> list[tuple[int, int]]:
 
     recipe.time_warper.update = recording_update
     return calls
+
+
+def test_warper_reduces_over_the_recipes_data_parallel_group():
+    """Every position's update gets the group of the recipe's data-parallel ranks, context-parallel ranks included."""
+    sentinel = object()
+    asked = []
+    recipe = _recipe(_model(REFERENCE), step=0, dllm_cfg={**DLLM_CFG, "warp_uniform_est": False})
+    recipe._get_dp_process_group = lambda include_cp=True: asked.append(include_cp) or sentinel
+    groups = []
+    recipe.time_warper.update = lambda t, losses, *, position, process_group: groups.append(process_group)
+
+    _train_step(recipe, [_batch(REFERENCE)])
+
+    assert asked == [True]
+    assert groups == [sentinel] * BLOCK
+
+
+@pytest.mark.parametrize("ranks", [(0, 1)])
+def test_self_conditioning_coin_is_logged_per_rank_and_equal_across_ranks(caplog, ranks):
+    """The coin is a function of the step alone, so two ranks at the same step log the same value."""
+    logged = {}
+    for rank in ranks:
+        recipe = _recipe(_model(REFERENCE), step=4)
+        recipe._get_dp_rank = lambda rank=rank: rank
+        recipe.dllm_strategy.sample_flow = _replay(REFERENCE)
+        with caplog.at_level(logging.DEBUG, logger="nemo_automodel.recipes.dllm.strategy"):
+            caplog.clear()
+            _train_step(recipe, [_batch(REFERENCE)])
+        (record,) = [r for r in caplog.records if "self-conditioning coin" in r.getMessage()]
+        logged[rank] = record.getMessage()
+
+    assert "step=4 micro_batch=0 dp_rank=0" in logged[0] and "dp_rank=1" in logged[1]
+    assert logged[0].split("->")[1] == logged[1].split("->")[1]
+
+
+def test_validation_does_not_log_the_coin(caplog):
+    recipe = _recipe(_model(REFERENCE), step=0)
+    batch = _batch(REFERENCE)
+
+    with caplog.at_level(logging.DEBUG, logger="nemo_automodel.recipes.dllm.strategy"):
+        recipe.dllm_strategy.forward_backward(
+            recipe, 0, batch, loss_buffer=[], num_diffusion_tokens=8, num_batches=1, is_train=False
+        )
+
+    assert not [r for r in caplog.records if "self-conditioning coin" in r.getMessage()]
 
 
 def test_warper_learns_from_the_micro_batchs_own_losses():
@@ -677,7 +991,9 @@ def test_estimation_forwards_do_not_self_condition_and_leave_the_gradients_alone
     model = _model(SELF_COND)
     recipe = _recipe(model, step=SELF_COND_METADATA["global_step"], dllm_cfg=cfg)
     reference_model = _model(SELF_COND)
-    reference = _recipe(reference_model, step=SELF_COND_METADATA["global_step"], dllm_cfg={**cfg, "warp_est_every": 10**9})
+    reference = _recipe(
+        reference_model, step=SELF_COND_METADATA["global_step"], dllm_cfg={**cfg, "warp_est_every": 10**9}
+    )
     for stand_in in (recipe, reference):
         stand_in.dllm_strategy.sample_flow = _replay(SELF_COND)
     passes = []

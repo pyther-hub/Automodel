@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Provenance: LafaStrategy is adapted from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag
-# ref-baseline, commit 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
+# Provenance: LafaStrategy is adapted from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at
+# commit 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
 #   src/lafa/flow_model.py (FlowModelWrapper: _sample_noise lines 248-249, _warp_active and _sample_t_units lines
 #     361-369, the time and noise draws of _prepare_flow_input lines 614-628, _use_self_cond_this_step lines 854-866)
 # Changes: the draws come from the recipe's per-sample generators, so they depend on the step and the sample's place
@@ -1439,6 +1439,31 @@ class BlockDiffusionStrategy(DLLMStrategy):
 
 
 @dataclass(frozen=True)
+class LafaEMASettings:
+    """The weight EMA of a Lafa run: the ``dllm`` section's ``ema_decay`` and ``ema_start_step``.
+
+    The recipe reads these while loading the checkpoint, before the strategy's other settings are parsed, so the EMA
+    can be restored with the checkpoint.
+
+    Attributes:
+        decay: The EMA decay; 0 or less turns the EMA off, as in the original.
+        start_step: Optimizer steps that must complete before the EMA first updates; the original's
+            ``ema_start_step``.
+    """
+
+    decay: float
+    start_step: int
+
+    @classmethod
+    def from_section(cls, dllm_cfg: dict) -> LafaEMASettings:
+        """Read ``ema_decay`` and ``ema_start_step`` from the ``dllm`` section; a missing key takes the original's default."""
+        return cls(
+            decay=float(dllm_cfg.get("ema_decay", LafaFlowSettings().ema_decay)),
+            start_step=int(dllm_cfg.get("ema_start_step", 0)),
+        )
+
+
+@dataclass(frozen=True)
 class _LafaTrainingSettings:
     """Lafa's training behaviour: the ``dllm`` section's keys, each defaulting to the original's value.
 
@@ -1456,6 +1481,12 @@ class _LafaTrainingSettings:
     warp_uniform_est: bool
     warp_est_every: int
     warp_est_samples: int
+    embed_norm_project: bool
+    ema_decay: float
+    ema_start_step: int
+
+    # Keys with no counterpart in a checkpoint's flow_config: the original passes ema_start_step to its trainer only.
+    _NOT_IN_FLOW_CONFIG = frozenset({"ema_start_step"})
 
     @classmethod
     def from_flow(cls, flow: LafaFlowSettings) -> _LafaTrainingSettings:
@@ -1471,12 +1502,16 @@ class _LafaTrainingSettings:
             warp_uniform_est=flow.warp_uniform_est,
             warp_est_every=flow.warp_est_every,
             warp_est_samples=flow.warp_est_samples,
+            embed_norm_project=flow.embed_norm_project,
+            ema_decay=flow.ema_decay,
+            ema_start_step=0,
         )
 
     @classmethod
     def from_section(cls, dllm_cfg: dict) -> _LafaTrainingSettings:
         """Read the training keys of the ``dllm`` section; a key it leaves out takes the original's default."""
         defaults = cls.from_flow(LafaFlowSettings())
+        ema = LafaEMASettings.from_section(dllm_cfg)
         return cls(
             flow_ce_weight=float(dllm_cfg.get("flow_ce_weight", defaults.flow_ce_weight)),
             flow_ce_enable=bool(dllm_cfg.get("flow_ce_enable", defaults.flow_ce_enable)),
@@ -1488,12 +1523,19 @@ class _LafaTrainingSettings:
             warp_uniform_est=bool(dllm_cfg.get("warp_uniform_est", defaults.warp_uniform_est)),
             warp_est_every=int(dllm_cfg.get("warp_est_every", defaults.warp_est_every)),
             warp_est_samples=int(dllm_cfg.get("warp_est_samples", defaults.warp_est_samples)),
+            embed_norm_project=bool(dllm_cfg.get("embed_norm_project", defaults.embed_norm_project)),
+            ema_decay=ema.decay,
+            ema_start_step=ema.start_step,
         )
 
     def differences(self, checkpoint: _LafaTrainingSettings) -> list[str]:
         """Describe each key whose value differs from the checkpoint's."""
         own, theirs = asdict(self), asdict(checkpoint)
-        return [f"{key}: dllm {own[key]!r}, checkpoint {theirs[key]!r}" for key in own if own[key] != theirs[key]]
+        return [
+            f"{key}: dllm {own[key]!r}, checkpoint {theirs[key]!r}"
+            for key in own
+            if own[key] != theirs[key] and key not in self._NOT_IN_FLOW_CONFIG
+        ]
 
 
 class _LafaModelSettings(NamedTuple):
@@ -1597,12 +1639,18 @@ class LafaStrategy(DLLMStrategy):
         """``"noise"``: the flow losses divide by the step's flow tokens."""
         return "noise"
 
+    @property
+    def embed_norm_project(self) -> bool:
+        """Whether the recipe restores the embedding's row norms after each optimizer step (``embed_norm_project``)."""
+        return self._training.embed_norm_project
+
     def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
         """Read Lafa's training settings from the ``dllm`` section and build :class:`LafaLoss`.
 
         Keys, each with the original's default: ``flow_ce_weight``, ``flow_ce_enable``, ``ar_loss``,
         ``ar_loss_weight``, ``denoise_mse_weight``, ``sc_drop_rate``, ``time_warp_start_step``,
-        ``warp_uniform_est``, ``warp_est_every`` and ``warp_est_samples``.
+        ``warp_uniform_est``, ``warp_est_every``, ``warp_est_samples``, ``embed_norm_project``, ``ema_decay`` and
+        ``ema_start_step``.
 
         Args:
             dllm_cfg: The ``dllm`` section.
@@ -1631,8 +1679,9 @@ class LafaStrategy(DLLMStrategy):
             recipe: The ``LafaSFTRecipe``.
 
         Raises:
-            ValueError: If the model is not one :class:`LafaForCausalLM`, the distributed strategy is not FSDP2,
-                context parallelism is on, or the recipe has no time warper.
+            ValueError: If the model is not one :class:`LafaForCausalLM`, its flow settings freeze the embedding or the
+                LM head, the distributed strategy is not FSDP2, context parallelism is on, or the recipe has no time
+                warper.
             NotImplementedError: If the model's time warper is shared by the block positions, which is not ported.
         """
         if recipe.mask_token_id is None:
@@ -1646,6 +1695,12 @@ class LafaStrategy(DLLMStrategy):
         if not isinstance(config, LafaConfig):
             raise ValueError(f"A LafaForCausalLM has a LafaConfig, got {type(config).__name__}.")
         flow = model.flow
+        if flow.freeze_embed or flow.freeze_lm_head:
+            raise ValueError(
+                "Lafa training with `flow_config.freeze_embed` or `freeze_lm_head` set is not supported; the recipe "
+                "does not freeze them. Set both to false in the checkpoint's flow_config, and freeze parameters "
+                "through the recipe's `freeze_config` if wanted."
+            )
         if not flow.time_warp_per_position:
             raise NotImplementedError(
                 "Lafa training with a time warper shared by the block positions (`time_warp_per_position: false`) "
@@ -1867,6 +1922,16 @@ class LafaStrategy(DLLMStrategy):
         step = int(recipe.step_scheduler.step)
         draw = self.sample_flow(input_ids, recipe.sample_generators(input_ids, microbatch_idx=idx), step=step)
         self_condition = is_train and settings.enable_self_cond and self._self_condition_this_step(step)
+        if is_train and settings.enable_self_cond:
+            # The coin depends on the step alone, so every rank must log the same value; a divergence here would
+            # desynchronize the ranks' collectives.
+            logger.debug(
+                "Lafa self-conditioning coin: step=%d micro_batch=%d dp_rank=%d -> %s",
+                step,
+                idx,
+                recipe._get_dp_rank(),
+                self_condition,
+            )
 
         model = recipe.model_parts[0]
         sync_ctx = (

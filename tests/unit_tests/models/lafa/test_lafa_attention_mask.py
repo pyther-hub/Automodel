@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Provenance: fixtures/attention_masks.npz holds masks produced by the original code of large-flow-lms
-# (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit 40885e933dd2798e4589e57a8cf1883839c76f0f,
+# (https://github.com/lafa-gh/large-flow-lms) at commit 40885e933dd2798e4589e57a8cf1883839c76f0f,
 # Apache License 2.0: src/lafa/attention.py create_packed_attention_mask (grid.*) and src/lafa/flow_model.py
 # FlowModelWrapper._prepare_flow_input (split.*). fixtures/reference.npz holds the mask the original fed its backbone
 # in one training forward. Both were written by a generator kept outside this repository (it imports the original
@@ -29,6 +29,8 @@ import pytest
 import torch
 
 from nemo_automodel.components.models.lafa.attention_mask import create_lafa_packed_attention_mask
+
+pytestmark = pytest.mark.cpu_only
 
 FIXTURES = Path(__file__).with_name("fixtures")
 MASKS = np.load(FIXTURES / "attention_masks.npz", allow_pickle=False)

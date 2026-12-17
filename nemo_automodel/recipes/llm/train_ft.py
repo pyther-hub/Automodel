@@ -102,6 +102,7 @@ from nemo_automodel.components.models.common.packing import (
     configure_packing_for_models,
     validate_thd_packing_support,
 )
+from nemo_automodel.components.optim.scheduler import require_scheduler_for_group_multipliers
 from nemo_automodel.components.quantization.fp8 import build_fp8_config
 from nemo_automodel.components.speculative.mtp import compute_mtp_prefix_hits, simulated_accept_length
 from nemo_automodel.components.training.benchmark_summary import BenchmarkSummary
@@ -943,6 +944,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             if self.cfg.lr_scheduler is not None
             else None
         )
+        if self.lr_scheduler is None:
+            require_scheduler_for_group_multipliers(self.optimizer)
 
         # Log model, parameter counts, norms, optimizer and scheduler
         self._log_model_and_optimizer_details(self.model_parts, self.optimizer, self.lr_scheduler)

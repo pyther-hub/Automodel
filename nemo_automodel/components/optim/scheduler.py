@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Sequence
 from typing import Any, TypeVar
 
 from torch.optim.optimizer import Optimizer
@@ -53,6 +54,45 @@ def _set_group_mults(optimizer: Optimizer) -> None:
             group["lr_mult"] = lr / base_lr if base_lr and lr is not None else 1.0
         if "wd_mult" not in group:
             group["wd_mult"] = wd / base_wd if base_wd and wd is not None else 1.0
+
+
+def require_scheduler_for_group_multipliers(optimizers: Sequence[Optimizer]) -> None:
+    """Reject per-group ``lr_mult`` / ``wd_mult`` that no scheduler will ever apply.
+
+    Call this only when the recipe has no ``lr_scheduler``. Only :meth:`OptimizerParamScheduler.step` multiplies a
+    group's ``lr_mult`` / ``wd_mult`` into its ``lr`` / ``weight_decay``. Groups that ``param_group_overrides`` builds
+    for the standard optimizers carry the multipliers but keep the optimizer's base ``lr`` / ``weight_decay``, so
+    without a scheduler they would silently train at 1x. Dion-family groups already hold the scaled values, so a group
+    is accepted when its ``lr`` equals ``defaults["lr"] * lr_mult`` and its ``weight_decay`` equals
+    ``defaults["weight_decay"] * wd_mult``. A group without these keys is never checked.
+
+    Args:
+        optimizers: The recipe's optimizers, one per model part, whose param groups hold their constructed values.
+
+    Raises:
+        ValueError: If a group's multiplier is not reflected in its ``lr`` or ``weight_decay``. The message names the
+            optimizer, the group and the field, and asks for an ``lr_scheduler`` section.
+    """
+    for optimizer_index, optimizer in enumerate(optimizers):
+        base = {
+            "lr": _as_float(optimizer.defaults.get("lr")),
+            "weight_decay": _as_float(optimizer.defaults.get("weight_decay")),
+        }
+        for group_index, group in enumerate(optimizer.param_groups):
+            for field, multiplier_key in (("lr", "lr_mult"), ("weight_decay", "wd_mult")):
+                multiplier = _as_float(group.get(multiplier_key))
+                value = _as_float(group.get(field))
+                base_value = base[field]
+                if base_value is None or multiplier is None or value is None:
+                    continue
+                expected = base_value * multiplier
+                if not math.isclose(value, expected, rel_tol=1e-9, abs_tol=0.0):
+                    raise ValueError(
+                        f"Optimizer {optimizer_index}, param group {group_index} sets {multiplier_key}={multiplier}, "
+                        f"but the recipe has no lr_scheduler, so it would be ignored ({field}={value}, expected "
+                        f"{expected}). Add an lr_scheduler section, for example "
+                        "`lr_decay_style: constant` with `lr_warmup_steps: 0`, or remove param_group_overrides."
+                    )
 
 
 class OptimizerParamScheduler:

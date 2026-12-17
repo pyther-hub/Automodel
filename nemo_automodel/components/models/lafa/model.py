@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Provenance: the model and its training forward are adapted from large-flow-lms
-# (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
+# (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
 #   src/lafa/flow_model.py (FlowModelWrapper: _setup_dit_adaln lines 168-195, with the shared adaLN of
 #     _precompute_shared_adaln lines 295-304, the residual _setup_self_cond lines
@@ -275,8 +275,8 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
         # Residual self-conditioning; zero weights make it the identity.
         self.sc_lin_a = nn.Linear(hidden_size, hidden_size, bias=False) if flow.enable_self_cond else None
         self.sc_lin_b = nn.Linear(hidden_size, hidden_size, bias=False) if flow.enable_self_cond else None
-        # Row norms of the embedding table for the embedding-norm projection, which is not ported yet. Every Lafa
-        # checkpoint holds the buffer.
+        # Row norms of the embedding table for the embedding-norm projection (``embed_norm.py``). Every Lafa
+        # checkpoint holds the buffer; zeros mean the norms are not captured yet.
         self.register_buffer("_embed_init_norm", torch.zeros(backbone_config.vocab_size, 1), persistent=True)
 
         self.post_init()
@@ -315,6 +315,14 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
                 nn.init.zeros_(module.weight[module.padding_idx])
         else:
             super()._init_weights(module)
+
+    @property
+    def embed_init_norm(self) -> torch.Tensor:
+        """The captured row norms of the token embedding: Tensor of shape [vocab, 1], all zero until captured.
+
+        A persistent buffer, so the checkpoint saves it. FSDP2 replicates it; it is not sharded like the embedding.
+        """
+        return self._embed_init_norm
 
     def get_input_embeddings(self) -> nn.Module:
         """Return the token embedding."""

@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Provenance: CHECKPOINT reproduces, for a tiny backbone, the config.json that LafaConfig.save_pretrained writes in
-# large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
+# large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0: src/lafa/configuration_lafa.py, with the flow settings
 # scripts/export_hf.py derives from config/lafa_0.5b.json. The rejected settings follow the checks in
 # src/lafa/configuration_lafa.py, src/lafa/flow_model.py (lines 61-138), src/lafa/modeling_lafa.py (lines 38-48) and
@@ -40,6 +40,8 @@ from transformers import PreTrainedConfig, Qwen2Config, Qwen3Config
 
 from nemo_automodel._transformers.model_init import get_hf_config
 from nemo_automodel.components.models.lafa.config import LafaConfig, LafaFlowSettings
+
+pytestmark = pytest.mark.cpu_only
 
 BACKBONE = {
     "architectures": ["Qwen2ForCausalLM"],

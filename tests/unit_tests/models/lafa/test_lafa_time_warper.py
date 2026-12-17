@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Provenance: fixtures/reference_time_warper.npz (with its .json metadata) holds outputs of the original TimeWarping
-# from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
+# from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, src/lafa/time_warping.py: tables after a fixed
 # sequence of update_warping calls, sampling queries on a fixed table (with ties on a flat CDF and an all-zero table),
 # and the conversions of load_state_dict. It was
@@ -34,6 +34,8 @@ from torch.distributed import ProcessGroup
 from nemo_automodel.components.checkpoint.checkpointing import load_torch_ckpt
 from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
 from nemo_automodel.recipes.base_recipe import BaseRecipe
+
+pytestmark = pytest.mark.cpu_only
 
 FIXTURES = Path(__file__).with_name("fixtures")
 METADATA = json.loads((FIXTURES / "reference_time_warper.json").read_text())

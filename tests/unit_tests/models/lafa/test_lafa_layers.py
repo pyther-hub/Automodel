@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Provenance: fixtures/reference.npz and fixtures/reference.json hold one training forward of the original
-# FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at tag ref-baseline, commit
+# FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen2. They were written by a
 # generator kept outside this repository (it imports the original code), with the settings, seeds and versions recorded
 # in reference.json. The checks mirror src/lafa/layers.py: TimestepEmbedder (lines 10-57), DiTAdaLN (lines 60-102)
@@ -39,6 +39,8 @@ from nemo_automodel.components.models.lafa.layers import (
 from nemo_automodel.components.models.llama.rope_utils import Qwen2RotaryEmbedding
 from nemo_automodel.components.models.qwen2.model import Qwen2DecoderLayer
 from nemo_automodel.components.models.qwen3.model import Qwen3DecoderLayer
+
+pytestmark = pytest.mark.cpu_only
 
 FIXTURES = Path(__file__).with_name("fixtures")
 REFERENCE = np.load(FIXTURES / "reference.npz", allow_pickle=False)
