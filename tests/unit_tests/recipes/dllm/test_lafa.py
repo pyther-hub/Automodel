@@ -32,9 +32,9 @@ import torch
 
 from nemo_automodel.components.distributed.config import DDPConfig, FSDP2Config
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
-from nemo_automodel.components.loss.dllm_loss import LafaLoss, lafa_flow_mask
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig, LafaFlowSettings
+from nemo_automodel.components.models.lafa.loss import LafaLoss, lafa_flow_mask
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
 from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
 from nemo_automodel.components.training.ema import EMAManager

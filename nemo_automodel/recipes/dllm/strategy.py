@@ -66,15 +66,13 @@ from nemo_automodel.components.loss.dllm_loss import (
     DLLMLossOutput,
     HybridDiffusionLLMLoss,
     IDLMLoss,
-    LafaLoss,
-    LafaLossOutput,
     MDLMCrossEntropyLoss,
     SCDDLoss,
     UnoDistillLoss,
-    lafa_flow_mask,
     scdd_schedule,
 )
 from nemo_automodel.components.models.lafa.config import LafaConfig, LafaFlowSettings
+from nemo_automodel.components.models.lafa.loss import LafaLoss, LafaLossOutput, lafa_flow_mask
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
 from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
 

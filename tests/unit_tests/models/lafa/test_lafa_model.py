@@ -34,9 +34,9 @@ from nemo_automodel._transformers.model_capabilities import ModelCapabilities, q
 from nemo_automodel._transformers.registry import ModelRegistry
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 from nemo_automodel.components.distributed.parallelizer import get_model_layer_groups
-from nemo_automodel.components.loss.dllm_loss import LafaLoss, LafaLossOutput, lafa_flow_mask
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
+from nemo_automodel.components.models.lafa.loss import LafaLoss, LafaLossOutput, lafa_flow_mask
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
 
 pytestmark = pytest.mark.cpu_only

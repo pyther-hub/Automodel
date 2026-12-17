@@ -32,10 +32,10 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from nemo_automodel._transformers.model_init import get_hf_config
-from nemo_automodel.components.loss.dllm_loss import LafaLoss, LafaLossOutput, lafa_flow_mask
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.layers import LafaDecoderLayer, LafaQwen3DecoderLayer
+from nemo_automodel.components.models.lafa.loss import LafaLoss, LafaLossOutput, lafa_flow_mask
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
 
 pytestmark = pytest.mark.cpu_only
