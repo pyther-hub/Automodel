@@ -22,7 +22,7 @@
 # data-parallel rank of the step, instead of always by the micro-batch's own count; the denoising expected embedding
 # comes from the model, which holds the embedding table; the flow mask is passed in rather than built here.
 
-"""Lafa's training losses and the flow mask they count."""
+"""Lafa's training losses, the flow mask and token counts they use, and their sums over a step."""
 
 from __future__ import annotations
 
@@ -279,3 +279,57 @@ class LafaLoss(nn.Module):
             denoise_mse_loss=None if denoise_mse is None else denoise_mse.detach(),
             flow_token_loss=token_loss.detach(),
         )
+
+
+def count_lafa_tokens(batches: list[dict], block_size: int) -> tuple[int, int]:
+    """Count a step's flow and AR tokens over its micro-batches.
+
+    Args:
+        batches: Micro-batch dicts whose ``loss_mask`` is a Tensor of shape [batch, sequence], nonzero at answer
+            positions; ``sequence`` is a positive multiple of ``block_size``.
+        block_size: Positions per block.
+
+    Returns:
+        ``(num_flow_tokens, num_ar_tokens)``, raw local counts: the answer positions whose whole block is answer,
+        and the answer positions after a sequence's first.
+    """
+    num_flow_tokens = 0
+    num_ar_tokens = 0
+    for batch in batches:
+        answer_mask = batch["loss_mask"].bool()
+        num_flow_tokens += int(lafa_flow_mask(answer_mask, block_size).sum())
+        num_ar_tokens += int(answer_mask[:, 1:].sum())
+    return num_flow_tokens, num_ar_tokens
+
+
+class LafaLossSums(NamedTuple):
+    """Lafa's loss components summed over a step's micro-batches on this rank.
+
+    Each micro-batch's component is divided by the step's token count already, so the sum over micro-batches and
+    data-parallel ranks is the step's value, as for ``dllm_loss``.
+
+    Attributes:
+        flow_ce_loss: Scalar Tensor.
+        ar_loss: Scalar Tensor, or ``None`` when the AR loss is off.
+        denoise_mse_loss: Scalar Tensor, or ``None`` when its weight is 0.
+    """
+
+    flow_ce_loss: torch.Tensor
+    ar_loss: torch.Tensor | None
+    denoise_mse_loss: torch.Tensor | None
+
+
+def _accumulate(total: torch.Tensor | None, term: torch.Tensor | None) -> torch.Tensor | None:
+    """Add an optional scalar Tensor to an optional running total."""
+    if term is None:
+        return total
+    return term if total is None else total + term
+
+
+def add_loss_sums(sums: LafaLossSums | None, losses: LafaLossOutput) -> LafaLossSums:
+    """Add one micro-batch's loss components to the sums so far; ``None`` starts them."""
+    return LafaLossSums(
+        flow_ce_loss=_accumulate(None if sums is None else sums.flow_ce_loss, losses.flow_ce_loss),
+        ar_loss=_accumulate(None if sums is None else sums.ar_loss, losses.ar_loss),
+        denoise_mse_loss=_accumulate(None if sums is None else sums.denoise_mse_loss, losses.denoise_mse_loss),
+    )

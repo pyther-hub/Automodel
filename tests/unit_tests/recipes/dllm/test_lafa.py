@@ -34,15 +34,14 @@ from nemo_automodel.components.distributed.config import DDPConfig, FSDP2Config
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig, LafaFlowSettings
-from nemo_automodel.components.models.lafa.loss import LafaLoss, lafa_flow_mask
+from nemo_automodel.components.models.lafa.loss import LafaLoss, LafaLossSums, lafa_flow_mask
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
+from nemo_automodel.components.models.lafa.sampling import LafaFlowDraw
+from nemo_automodel.components.models.lafa.settings import LafaEMASettings
 from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
 from nemo_automodel.components.training.ema import EMAManager
 from nemo_automodel.recipes.base_recipe import BaseRecipe
 from nemo_automodel.recipes.dllm.strategy import (
-    LafaEMASettings,
-    LafaFlowDraw,
-    LafaLossSums,
     LafaStrategy,
     MDLMStrategy,
     get_dllm_strategy,

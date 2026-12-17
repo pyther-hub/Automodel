@@ -53,9 +53,10 @@ from torch.distributed.fsdp import FSDPModule
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
 from nemo_automodel.components.models.lafa.embed_norm import capture_embedding_row_norms, project_embedding_rows
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
+from nemo_automodel.components.models.lafa.settings import LafaEMASettings
 from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
 from nemo_automodel.components.training.ema import EMAManager
-from nemo_automodel.recipes.dllm.strategy import LafaEMASettings, LafaStrategy
+from nemo_automodel.recipes.dllm.strategy import LafaStrategy
 from nemo_automodel.recipes.dllm.train_ft import DiffusionLMSFTRecipe, corruption_sample_seed
 
 # Seeds of the estimation streams are this far from the training stream's, so no two streams draw alike.
