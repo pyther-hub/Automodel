@@ -40,13 +40,32 @@ from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module, initialize_rms_norm_module
-from nemo_automodel.components.models.hunyuan_image3.layers import timestep_embedding
 from nemo_automodel.components.models.qwen2.model import Qwen2Attention, Qwen2SeparateMLP
 from nemo_automodel.components.models.qwen3.model import Qwen3DecoderLayer
 
 # Lafa times lie in [0, 1]; the sinusoid sees them scaled to [0, 1000].
 _TIME_SCALE = 1000.0
 _MLP_INIT_STD = 0.02
+
+
+def _sinusoidal_embedding(t: torch.Tensor, dim: int, max_period: float = 10000.0) -> torch.Tensor:
+    """Sinusoidal features of flow times, cosine half first.
+
+    Args:
+        t: Times in [0, 1], Tensor of any shape.
+        dim: Number of features; an odd ``dim`` gets a last feature of zero.
+        max_period: Longest sinusoid period.
+
+    Returns:
+        The features, float32 Tensor of shape [*t.shape, dim].
+    """
+    half = dim // 2
+    freqs = torch.exp(-math.log(max_period) * torch.arange(half, dtype=torch.float32, device=t.device) / half)
+    phases = (t.float() * _TIME_SCALE).unsqueeze(-1) * freqs
+    embedding = torch.cat([torch.cos(phases), torch.sin(phases)], dim=-1)
+    if dim % 2:
+        embedding = torch.cat([embedding, torch.zeros_like(embedding[..., :1])], dim=-1)
+    return embedding
 
 
 class LafaTimestepEmbedder(nn.Module):
@@ -95,8 +114,7 @@ class LafaTimestepEmbedder(nn.Module):
         Returns:
             Embeddings ``[..., hidden_size]`` in the parameter dtype.
         """
-        features = timestep_embedding(t.float().reshape(-1) * _TIME_SCALE, self.frequency_embedding_size)
-        features = features.view(*t.shape, self.frequency_embedding_size)
+        features = _sinusoidal_embedding(t, self.frequency_embedding_size)
         return self.mlp(features.to(next(self.mlp.parameters()).dtype))
 
 
