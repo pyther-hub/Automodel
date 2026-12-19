@@ -109,17 +109,17 @@ class LafaTimestepEmbedder(nn.Module):
         """Embed times.
 
         Args:
-            t: Times in [0, 1], any shape ``[...]``, typically ``[B, S]``.
+            t: Times in [0, 1], Tensor of any shape, typically [batch, sequence].
 
         Returns:
-            Embeddings ``[..., hidden_size]`` in the parameter dtype.
+            The embeddings, Tensor of shape [*t.shape, hidden], in the parameter dtype.
         """
         features = _sinusoidal_embedding(t, self.frequency_embedding_size)
         return self.mlp(features.to(next(self.mlp.parameters()).dtype))
 
 
 class LafaModulation(NamedTuple):
-    """Per-position modulation for one decoder layer; each tensor broadcasts against ``[B, S, H]``.
+    """Per-position modulation for one decoder layer; each tensor broadcasts against [batch, sequence, hidden].
 
     The shifts are ``None`` when the adaLN has no shift outputs.
     """
@@ -190,7 +190,7 @@ class LafaAdaLN(nn.Module):
         """Compute one layer's modulation.
 
         Args:
-            condition: Time embedding ``[..., hidden_size]``, typically ``[B, S, hidden_size]``.
+            condition: Time embedding, Tensor of shape [..., hidden], typically [batch, sequence, hidden].
 
         Returns:
             The modulation, each tensor shaped like ``condition``.
@@ -291,18 +291,18 @@ class LafaDecoderLayer(nn.Module):
         """Run the modulated layer.
 
         Args:
-            hidden_states: Input ``[B, S, H]``.
-            modulation: Scales, shifts and gates, each broadcastable to ``[B, S, H]``.
+            hidden_states: Input, Tensor of shape [batch, sequence, hidden].
+            modulation: Scales, shifts and gates, each broadcastable to [batch, sequence, hidden].
             position_embeddings: RoPE tensors ``(cos, sin)``, as for ``Qwen2DecoderLayer``.
             attention_mask: Attention mask passed to the attention kernel.
-            position_ids: Position ids ``[B, S]``.
+            position_ids: Position ids, Long Tensor of shape [batch, sequence].
             past_key_values: Optional KV cache.
             use_cache: Whether to update the KV cache.
-            cache_position: Optional cache positions ``[S]``.
+            cache_position: Optional cache positions, Long Tensor of shape [sequence].
             **kwargs: Further attention arguments.
 
         Returns:
-            Output ``[B, S, H]``.
+            Output, Tensor of shape [batch, sequence, hidden].
         """
         return _modulated_layer_forward(
             hidden_states,
@@ -347,7 +347,7 @@ class LafaQwen3DecoderLayer(Qwen3DecoderLayer):
         """Run the modulated layer; the arguments are those of ``LafaDecoderLayer.forward``.
 
         Returns:
-            Output ``[B, S, H]``.
+            Output, Tensor of shape [batch, sequence, hidden].
         """
         return _modulated_layer_forward(
             hidden_states,

@@ -48,8 +48,8 @@ def create_lafa_packed_attention_mask(
         dtype: Dtype of the mask, typically the model's.
 
     Returns:
-        ``[1, 1, 2L, 2L]`` tensor, ``0`` where the query (row) may attend to the key (column) and ``-inf`` elsewhere,
-        for eager and SDPA attention.
+        Tensor of shape [1, 1, 2 * seq_len, 2 * seq_len], ``0`` where the query (row) may attend to the key (column)
+        and ``-inf`` elsewhere, for eager and SDPA attention.
 
     Raises:
         ValueError: If ``seq_len`` or ``block_size`` is below 1.

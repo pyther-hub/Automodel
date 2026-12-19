@@ -112,14 +112,15 @@ class LafaModel(nn.Module):
         """Run the decoder layers on embeddings.
 
         Args:
-            inputs_embeds: Input embeddings ``[B, S, H]``.
-            modulations: One modulation per decoder layer, each broadcastable to ``[B, S, H]``. A model with one
+            inputs_embeds: Input embeddings, Tensor of shape [batch, sequence, hidden].
+            modulations: One modulation per decoder layer, each broadcastable to [batch, sequence, hidden]. A model
+                with one
                 adaLN shared by every layer passes the same modulation for each.
-            attention_mask: Additive attention mask ``[1, 1, S, S]``.
-            position_ids: Position ids ``[B, S]``.
+            attention_mask: Additive attention mask, Tensor of shape [1, 1, sequence, sequence].
+            position_ids: Position ids, Long Tensor of shape [batch, sequence].
 
         Returns:
-            The final-normed hidden states ``[B, S, H]``.
+            The final-normed hidden states, Tensor of shape [batch, sequence, hidden].
 
         Raises:
             ValueError: If the number of modulations differs from the number of layers.
@@ -169,7 +170,7 @@ class LafaBackbone(nn.Module):
         """Compute logits from embeddings; the arguments are those of ``LafaModel.forward``.
 
         Returns:
-            Logits ``[B, S, V]``.
+            Logits, Tensor of shape [batch, sequence, vocab].
         """
         hidden_states = self.model(
             inputs_embeds, modulations=modulations, attention_mask=attention_mask, position_ids=position_ids
@@ -347,7 +348,7 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
         instead, which gives the same tensors.
 
         Args:
-            time_embedding: Time embedding ``[B, S, H]``.
+            time_embedding: Time embedding, Tensor of shape [batch, sequence, hidden].
 
         Returns:
             One modulation per decoder layer.

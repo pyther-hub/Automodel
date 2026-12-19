@@ -48,8 +48,8 @@ _MIN_DENSITY = 1e-12
 class LafaTimeWarperState(TypedDict):
     """The warper's state, in the original's ``time_warper.pt`` format.
 
-    ``loss_ema`` is a float32 CPU tensor: ``[block_size, num_bins]`` for a per-position warper, ``[num_bins]`` for a
-    shared one.
+    ``loss_ema`` is a float32 CPU Tensor of shape [block_size, num_bins] for a per-position warper and [num_bins]
+    for a shared one, where ``block_size`` is the number of positions in a block of the noisy half.
     """
 
     dist: Literal["ema"]
@@ -175,12 +175,23 @@ class LafaTimeWarper:
         return grid
 
     def sample(self, num_samples: int) -> torch.Tensor:
-        """Draw ``num_samples`` flow times from the pooled density, with the global torch RNG."""
+        """Draw ``num_samples`` flow times from the pooled density, with the global torch RNG.
+
+        Returns:
+            Times in [0, 1], Tensor of shape [num_samples], on the warper's device.
+        """
         quantiles = torch.rand(num_samples, device=self.device)
         return self._time_at_quantile(quantiles, self._pooled_histogram())
 
     def sample_coupled(self, quantile: torch.Tensor) -> torch.Tensor:
-        """Map one quantile per block to a flow time for each of its positions: ``[N] -> [N, block_size]``."""
+        """Map one quantile per block to a flow time for each of its positions.
+
+        Args:
+            quantile: One quantile in [0, 1] per block, Tensor of shape [blocks].
+
+        Returns:
+            Times in [0, 1], Tensor of shape [blocks, block_size], on the warper's device.
+        """
         quantile = quantile.to(self.device)
         histograms = self._position_histograms()
         return torch.stack([self._time_at_quantile(quantile, histogram) for histogram in histograms], dim=1)
@@ -189,11 +200,14 @@ class LafaTimeWarper:
         """Give each block's anchor position the uniform time ``t``, and the other positions its quantile.
 
         The anchor position keeps its input time, so every position sees the full time range as the anchors vary
-        over blocks. Returns ``[N, block_size]`` on ``t``'s device.
+        over blocks.
 
         Args:
-            t: One flow time per block, ``[N]``.
-            anchor: The anchor position of each block, ``[N]``, in ``[0, block_size)``.
+            t: One flow time per block, Tensor of shape [blocks].
+            anchor: The anchor position of each block, in ``[0, block_size)``, Long Tensor of shape [blocks].
+
+        Returns:
+            Times in [0, 1], Tensor of shape [blocks, block_size], on ``t``'s device.
         """
         if anchor.shape != t.shape:
             raise ValueError(f"t and anchor must have the same shape, got {tuple(t.shape)} and {tuple(anchor.shape)}")
@@ -212,11 +226,19 @@ class LafaTimeWarper:
         return torch.stack(times, dim=1).to(output_device)
 
     def grid(self, num_steps: int) -> torch.Tensor:
-        """Return an ascending Euler grid of ``num_steps + 1`` times from the pooled density, pinned to 0 and 1."""
+        """Return an ascending Euler grid from the pooled density, pinned to 0 and 1.
+
+        Returns:
+            Times, Tensor of shape [num_steps + 1], on the warper's device.
+        """
         return self._euler_grid(num_steps, self._pooled_histogram())
 
     def grid_per_position(self, num_steps: int) -> torch.Tensor:
-        """Return one ascending Euler grid per position, ``[block_size, num_steps + 1]``, pinned to 0 and 1."""
+        """Return one ascending Euler grid per position, pinned to 0 and 1.
+
+        Returns:
+            Times, Tensor of shape [block_size, num_steps + 1], on the warper's device.
+        """
         histograms = self._position_histograms()
         return torch.stack([self._euler_grid(num_steps, histogram) for histogram in histograms], dim=0)
 
@@ -248,8 +270,8 @@ class LafaTimeWarper:
         with no samples, or the reduction deadlocks.
 
         Args:
-            t: Flow times of the samples, any shape.
-            losses: The loss of each sample, with as many elements as ``t``.
+            t: Flow times of the samples, Tensor of any shape.
+            losses: The loss of each sample, Tensor with as many elements as ``t``.
             position: The block position the samples belong to; required for a per-position warper and ``None``
                 for a shared one.
             process_group: The data-parallel group whose ranks share the histograms, or ``None`` for one process.
