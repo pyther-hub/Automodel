@@ -25,18 +25,24 @@
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
+from transformers.initialization import no_init_weights
 
-from nemo_automodel._transformers.model_init import get_hf_config
+from nemo_automodel import NeMoAutoModelForCausalLM
+from nemo_automodel._transformers import auto_model
+from nemo_automodel._transformers.infrastructure import apply_model_infrastructure
+from nemo_automodel._transformers.model_init import _init_model, get_hf_config
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.layers import LafaDecoderLayer, LafaQwen3DecoderLayer
 from nemo_automodel.components.models.lafa.loss import LafaLoss, LafaLossOutput, lafa_flow_mask
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
+from nemo_automodel.components.utils.model_utils import init_empty_weights
 
 pytestmark = pytest.mark.cpu_only
 
@@ -279,15 +285,9 @@ def test_released_layout_loads_into_matching_tiny_model(name, tmp_path):
     assert torch.isfinite(output.logits.float()).all()
 
 
-@pytest.mark.parametrize("name", RELEASED_NAMES)
-def test_full_size_model_matches_released_layout(name):
-    """The released config builds, on the meta device, exactly the released checkpoint's names, shapes and dtypes."""
+def _full_size_layout(name: str) -> dict[str, tuple[torch.dtype, list[int]]]:
+    """Return every tensor name of a released checkpoint with its dtype and shape."""
     layout = LAYOUTS[f"lafa-hf/{name}"]
-    config = get_hf_config(str(RELEASED / name), "sdpa")
-    with torch.device("meta"):
-        model = LafaForCausalLM(config, BACKEND)
-
-    own = {key: (value.dtype, list(value.shape)) for key, value in model.state_dict().items()}
     expected = {}
     for pattern, (dtype, shape) in layout["tensors"].items():
         if pattern.startswith("backbone.model.layers.{i}."):
@@ -299,8 +299,87 @@ def test_full_size_model_matches_released_layout(name):
             continue
         for index in range(count):
             expected[pattern.format(i=index)] = (DTYPES[dtype], shape)
+    return expected
+
+
+@pytest.mark.parametrize("name", RELEASED_NAMES)
+def test_full_size_model_matches_released_layout(name):
+    """The released config builds, on the meta device, exactly the released checkpoint's names, shapes and dtypes."""
+    layout = LAYOUTS[f"lafa-hf/{name}"]
+    config = get_hf_config(str(RELEASED / name), "sdpa")
+    with torch.device("meta"):
+        model = LafaForCausalLM(config, BACKEND)
+
+    own = {key: (value.dtype, list(value.shape)) for key, value in model.state_dict().items()}
 
     assert len(own) == layout["num_tensors"]
-    assert own == expected
+    assert own == _full_size_layout(name)
     layer_class = LafaQwen3DecoderLayer if name == "lafa-8B" else LafaDecoderLayer
     assert all(type(layer) is layer_class for layer in model.backbone.model.layers)
+
+
+@pytest.mark.parametrize("name", RELEASED_NAMES)
+def test_from_pretrained_loads_released_layout(name, tmp_path):
+    """The entry point the YAML uses loads a checkpoint in the released layout: every tensor, and the same logits."""
+    config = _tiny_config(name, dtype=torch.bfloat16)
+    config._attn_implementation = "sdpa"
+    reference = LafaForCausalLM(config, BACKEND)
+    generator = torch.Generator().manual_seed(0)
+    weights = {
+        key: torch.randn(reference.state_dict()[key].shape, generator=generator).to(dtype) * 0.02
+        for key, dtype in _expand(name, TINY_LAYERS).items()
+    }
+    reference.load_state_dict(weights, strict=True)
+    config.architectures = _released_config(name)["architectures"]
+    config.save_pretrained(tmp_path)
+    save_file(weights, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+
+    # The public loader asks for the current CUDA device and moves the model there; keep both on the CPU.
+    def on_cpu(*args: object, **kwargs: object) -> torch.nn.Module:
+        return apply_model_infrastructure(*args, **{**kwargs, "device": torch.device("cpu")})
+
+    with (
+        patch.object(torch.cuda, "current_device", return_value=0),
+        patch.object(auto_model, "apply_model_infrastructure", on_cpu),
+    ):
+        loaded = NeMoAutoModelForCausalLM.from_pretrained(
+            str(tmp_path),
+            torch_dtype=torch.bfloat16,
+            backend=BACKEND,
+            attn_implementation="sdpa",
+            use_liger_kernel=False,
+            use_sdpa_patching=False,
+        )
+
+    # NeMo's loader returns a subclass that carries the capability flags.
+    assert isinstance(loaded, LafaForCausalLM)
+    assert {value.device.type for value in loaded.state_dict().values()} == {"cpu"}
+    # Whatever rotary_buffer_dtype says, the rotary frequencies of this bfloat16 load are float32.
+    assert loaded.backbone.model.rotary_emb.inv_freq.dtype == torch.float32
+    own = loaded.state_dict()
+    assert sorted(own) == sorted(weights), f"missing {set(weights) - set(own)}, unexpected {set(own) - set(weights)}"
+    for key, value in weights.items():
+        assert own[key].dtype == value.dtype and torch.equal(own[key], value), key
+    batch = _batch(TINY_VOCAB, torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        assert torch.equal(loaded(**batch).logits, reference(**batch).logits)
+
+
+@pytest.mark.parametrize("name", RELEASED_NAMES)
+def test_nemo_builds_released_sizes_on_meta(name):
+    """NeMo's model init builds each released size on the meta device with the checkpoint's tensors."""
+    with no_init_weights(), init_empty_weights():
+        is_custom_model, model = _init_model(
+            NeMoAutoModelForCausalLM,
+            str(RELEASED / name),
+            "sdpa",
+            torch.bfloat16,
+            None,
+            False,
+            backend=BACKEND,
+        )
+
+    assert is_custom_model and type(model) is LafaForCausalLM
+    own = {key: (value.dtype, list(value.shape)) for key, value in model.state_dict().items()}
+    assert own == _full_size_layout(name)
+    assert all(parameter.is_meta for parameter in model.parameters())
