@@ -13,12 +13,13 @@
 # limitations under the License.
 #
 # Provenance: fixtures/reference.npz and fixtures/reference_self_cond.npz (with their .json metadata) hold training
-# forwards of the original FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at
-# commit 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen2: one at
-# step 0 without self-conditioning, one at step 1 with it. They were written by a generator kept outside this
-# repository (it imports the original code), with the settings, seeds and versions recorded in the .json files. The
-# checks mirror src/lafa/flow_model.py (_prepare_flow_input lines 601-667, the self-conditioning pass lines 868-917,
-# the training forward lines 1258-1326) and src/lafa/loss.py (cross_entropy_loss, lines 5-35).
+# forwards of the original FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at commit
+# 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen2: one at step 0 without
+# self-conditioning, one at step 1 with it. They were written by nemo_fixtures/generate_reference.py of
+# https://github.com/pyther-hub/large-flow-lms, branch nemo-fixture-generator (it imports the original code), with the
+# settings, seeds and versions recorded in the .json files. The checks mirror src/lafa/flow_model.py
+# (_prepare_flow_input lines 601-667, the self-conditioning pass lines 868-917, the training forward lines 1258-1326)
+# and src/lafa/loss.py (cross_entropy_loss, lines 5-35).
 
 """LafaForCausalLM against the original's logits, and with LafaLoss its losses; its initialisation, checks and
 registration."""

@@ -15,11 +15,13 @@
 # Provenance: fixtures/reference_qwen3_shared.npz (with its .json metadata) holds one training forward of the original
 # FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen3 under the config/lafa_8b.json
-# flow settings (one adaLN shared by every layer, src/lafa/flow_model.py lines 168-195). It was written by a generator
-# kept outside this repository (it imports the original code), with the settings, seeds and versions recorded in the
-# .json file. fixtures/released/released_layouts.json lists every tensor name, shape and dtype of the released
-# checkpoints lafa-hf/lafa-0.5B, lafa-hf/lafa-7B and lafa-hf/lafa-8B (Apache License 2.0) at the revisions it records,
-# read from their safetensors headers only; fixtures/released/<name>/config.json are their config.json files.
+# flow settings (one adaLN shared by every layer, src/lafa/flow_model.py lines 168-195). It was written by
+# nemo_fixtures/generate_reference.py of https://github.com/pyther-hub/large-flow-lms, branch nemo-fixture-generator (it
+# imports the original code), with the settings, seeds and versions recorded in the .json file.
+# fixtures/released/released_layouts.json, written by nemo_fixtures/extract_released_layouts.py of the same branch,
+# lists every tensor name, shape and dtype of the released checkpoints lafa-hf/lafa-0.5B, lafa-hf/lafa-7B and
+# lafa-hf/lafa-8B (Apache License 2.0) at the revisions it records, read from their safetensors headers only;
+# fixtures/released/<name>/config.json are their config.json files.
 
 """Lafa's shared adaLN and Qwen3 backbone, and the released checkpoints' tensor layouts, on tiny and meta models."""
 

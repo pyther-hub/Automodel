@@ -14,7 +14,9 @@
 #
 # Provenance: fixtures/released/lafa-0.5B/config.json is the config.json of the released checkpoint lafa-hf/lafa-0.5B
 # (Apache License 2.0); its flow_config supplies the flow settings here. fixtures/released/released_layouts.json lists
-# the tensor names of the released checkpoints, read from their safetensors headers only.
+# the tensor names of the released checkpoints, read from their safetensors headers only by
+# nemo_fixtures/extract_released_layouts.py of https://github.com/pyther-hub/large-flow-lms, branch
+# nemo-fixture-generator.
 
 """Converting a plain Qwen2 checkpoint into a Lafa checkpoint that predicts exactly as the base model."""
 

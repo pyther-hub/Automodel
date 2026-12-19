@@ -13,12 +13,12 @@
 # limitations under the License.
 #
 # Provenance: fixtures/reference_time_warper.npz (with its .json metadata) holds outputs of the original TimeWarping
-# from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at commit
-# 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, src/lafa/time_warping.py: tables after a fixed
-# sequence of update_warping calls, sampling queries on a fixed table (with ties on a flat CDF and an all-zero table),
-# and the conversions of load_state_dict. It was
-# written by a generator kept outside this repository (it imports the original code), with the settings, seeds and
-# versions recorded in the .json file. The update order mirrors src/lafa/flow_model.py lines 1328-1365.
+# from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at commit 40885e933dd2798e4589e57a8cf1883839c76f0f,
+# Apache License 2.0, src/lafa/time_warping.py: tables after a fixed sequence of update_warping calls, sampling queries
+# on a fixed table (with ties on a flat CDF and an all-zero table), and the conversions of load_state_dict. It was
+# written by nemo_fixtures/generate_reference.py of https://github.com/pyther-hub/large-flow-lms, branch
+# nemo-fixture-generator (it imports the original code), with the settings, seeds and versions recorded in the .json
+# file. The update order mirrors src/lafa/flow_model.py lines 1328-1365.
 
 """LafaTimeWarper against the original TimeWarping, and its state, checks and data-parallel reduction."""
 
