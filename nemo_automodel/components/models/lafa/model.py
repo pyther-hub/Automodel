@@ -30,7 +30,7 @@
 A training forward packs the clean sequence and a noised copy of it, ``[clean L | noisy L]``, into one backbone pass.
 Every decoder layer is modulated by the flow time of each position through adaLN, one per layer or one shared by all
 layers; the clean half is at time 1. The forward returns the packed logits and the embeddings the losses need; the
-losses themselves are ``LafaLoss`` (``components/models/lafa/loss.py``), which the training strategy calls.
+losses themselves belong to the training code.
 
 Parameter names follow the original checkpoints (``backbone.model.*``, ``backbone.lm_head``, ``time_embed``,
 ``adaln_layers.<i>``, ``sc_lin_a``, ``sc_lin_b``, ``_embed_init_norm``), so they load without a state-dict adapter. A
@@ -180,7 +180,7 @@ class LafaBackbone(nn.Module):
 
 @dataclass(frozen=True)
 class LafaOutput:
-    """Output of a Lafa training forward: what ``LafaLoss`` needs.
+    """Output of a Lafa training forward: what the Lafa losses need.
 
     Attributes:
         logits: Tensor of shape [batch, 2 * sequence, vocab]: the packed sequence's logits, clean half first.
