@@ -383,3 +383,41 @@ def test_nemo_builds_released_sizes_on_meta(name):
     own = {key: (value.dtype, list(value.shape)) for key, value in model.state_dict().items()}
     assert own == _full_size_layout(name)
     assert all(parameter.is_meta for parameter in model.parameters())
+
+
+@pytest.mark.parametrize("name", RELEASED_NAMES)
+def test_stand_in_loss_reaches_every_lafa_module(name):
+    """A loss on the logits alone sends a non-zero gradient to every module of the Lafa forward."""
+    torch.manual_seed(0)
+    model = LafaForCausalLM(_tiny_config(name, dtype=torch.float32), BACKEND)
+    # Move the adaLN weights and sc_lin_b off their (near-)zero start: zero adaLN weights would cut the time embedder
+    # off from the logits, and a zero sc_lin_b would leave the self-conditioning signal out of the input.
+    generator = torch.Generator().manual_seed(2)
+    sc_lin_b = model.sc_lin_b
+    assert sc_lin_b is not None
+    with torch.no_grad():
+        for weight in [adaln.adaLN_modulation[1].weight for adaln in model.adaln_layers] + [sc_lin_b.weight]:
+            weight.add_(0.05 * torch.randn(weight.shape, generator=generator))
+
+    output = model(**_batch(TINY_VOCAB, torch.Generator().manual_seed(1)), self_condition=True)
+    output.logits.float().square().mean().backward()
+
+    modules = {
+        "time_embed": model.time_embed,
+        "sc_lin_a": model.sc_lin_a,
+        "sc_lin_b": model.sc_lin_b,
+        "embed_tokens": model.backbone.model.embed_tokens,
+        "lm_head": model.backbone.lm_head,
+        **{f"adaln_layers.{index}": adaln for index, adaln in enumerate(model.adaln_layers)},
+        **{f"layers.{index}": layer for index, layer in enumerate(model.backbone.model.layers)},
+    }
+    assert {"time_embed", "sc_lin_a"} <= set(modules)
+    for module_name, module in modules.items():
+        assert module is not None, module_name
+        parameters = list(module.named_parameters())
+        assert parameters, module_name
+        for parameter_name, parameter in parameters:
+            label = f"{module_name}.{parameter_name}"
+            assert parameter.grad is not None, label
+            assert torch.isfinite(parameter.grad).all(), label
+            assert parameter.grad.abs().sum() > 0, label
