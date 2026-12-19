@@ -19,6 +19,8 @@
 #     clone of the input embedding)
 #   src/lafa/flow_model.py (FlowModelWrapper.__init__, lines 100-111: noise_sigma is the standard deviation of the
 #     embedding table as loaded, in bfloat16, and the embedding-norm buffer starts at zero)
+#   train_flow.py (FlowConfig, lines 139-141 and 149-152: the training defaults time_warp_num_bins 200 and
+#     time_warp_start_step 500 of a run that starts from an autoregressive model)
 # The original adapts the backbone in memory at the start of every run; this module writes the result once as a
 # Lafa checkpoint.
 
@@ -34,7 +36,8 @@ Usage::
         --source <qwen_checkpoint_dir> --output <lafa_checkpoint_dir> --flow-config <flow_settings.json>
 
 ``--flow-config`` is a JSON object of flow settings (``LAFA_FLOW_SETTINGS``), for example the ``flow_config`` of a
-released Lafa ``config.json``.
+released Lafa ``config.json``. If it leaves out ``time_warp_num_bins`` or ``time_warp_start_step``, the checkpoint
+gets 200 and 500, the original training script's defaults.
 """
 
 from __future__ import annotations
@@ -67,6 +70,9 @@ TOKENIZER_FILES = (
     "added_tokens.json",
     "chat_template.jinja",
 )
+# A converted checkpoint is trained next as the original trains from an autoregressive model, so these two settings
+# take the original training script's defaults, not the flow wrapper's (100 and 0) that LafaConfig falls back to.
+_FROM_AR_FLOW_DEFAULTS: dict[str, FlowSettingValue] = {"time_warp_num_bins": 200, "time_warp_start_step": 500}
 _EMBEDDING_KEY = "model.embed_tokens.weight"
 _LM_HEAD_KEY = "lm_head.weight"
 
@@ -85,7 +91,8 @@ def convert_qwen_to_lafa(
     Args:
         source_dir: A Qwen2 or Qwen3 causal-LM checkpoint: ``config.json`` and ``*.safetensors``.
         output_dir: The directory to write; created if missing.
-        flow_config: The flow settings by name; each one left out takes the original default.
+        flow_config: The flow settings by name. ``time_warp_num_bins`` and ``time_warp_start_step`` default to 200
+            and 500; each other one left out takes the original FlowModelWrapper default.
 
     Returns:
         The configuration that was written.
@@ -115,7 +122,7 @@ def convert_qwen_to_lafa(
 
     config = LafaConfig(
         backbone_config=backbone_config,
-        flow_config=dict(flow_config),
+        flow_config={**_FROM_AR_FLOW_DEFAULTS, **flow_config},
         noise_sigma=embedding.to(torch.bfloat16).std().item(),
         dtype=backbone_config.dtype,
     )

@@ -155,6 +155,20 @@ def test_rejects_untied_checkpoint_without_head(qwen_dir, tmp_path):
         convert_qwen_to_lafa(qwen_dir, tmp_path / "lafa", RELEASED_FLOW)
 
 
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [({}, (200, 500)), ({"time_warp_num_bins": 64, "time_warp_start_step": 0}, (64, 0))],
+    ids=["left-out", "given"],
+)
+def test_warp_settings_default_to_the_training_script(qwen_dir, tmp_path, changes, expected):
+    """A setting the flow JSON leaves out takes the training script's default; one it gives is kept."""
+    flow = {key: value for key, value in RELEASED_FLOW.items() if not key.startswith("time_warp_")}
+    convert_qwen_to_lafa(qwen_dir, tmp_path / "lafa", {**flow, **changes})
+
+    settings = LafaConfig.from_pretrained(tmp_path / "lafa").flow_settings
+    assert (settings.time_warp_num_bins, settings.time_warp_start_step) == expected
+
+
 def test_command_line_writes_the_same_checkpoint(qwen_dir, tmp_path):
     """The command line gives the same checkpoint as the function."""
     flow_path = tmp_path / "flow.json"

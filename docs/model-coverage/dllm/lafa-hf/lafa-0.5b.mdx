@@ -51,7 +51,7 @@ uv run python -m nemo_automodel.components.models.lafa.convert \
   --source <qwen_checkpoint_dir> --output <lafa_checkpoint_dir> --flow-config <flow_settings.json>
 ```
 
-`--flow-config` is a JSON object of flow settings, for example the `flow_config` of a released Lafa `config.json`.
+`--flow-config` is a JSON object of flow settings, for example the `flow_config` of a released Lafa `config.json`. If it leaves out `time_warp_num_bins` or `time_warp_start_step`, the converted checkpoint gets 200 and 500, the original training script's defaults.
 
 ## Model Reference
 
