@@ -101,8 +101,9 @@ class LafaConfig(PreTrainedConfig):
     class of its ``model_type``. ``flow_config`` holds the flow settings by name (see ``LAFA_FLOW_SETTINGS``); a
     setting it leaves out takes the original FlowModelWrapper default. ``noise_sigma`` is the standard deviation of
     the embedding table, which scales the flow noise. ``weight_variant`` says whether the saved weights are the raw
-    training weights or their EMA. ``provenance`` is free-form export metadata. ``rotary_buffer_dtype`` selects
-    whether rotary caches follow the model dtype or stay in float32 at inference.
+    training weights or their EMA. ``provenance`` is free-form export metadata. ``rotary_buffer_dtype`` is the
+    original's choice between rotary buffers in the model dtype (``"model"``) and in float32. NeMo keeps them in
+    float32 whichever is set, so a bfloat16 run differs slightly from the original's with ``"model"``.
 
     ``tie_word_embeddings`` defaults to the backbone's value and must agree with it.
     """
@@ -190,7 +191,7 @@ class LafaConfig(PreTrainedConfig):
             )
         if flow.two_time and not flow.distill_second_time_bias:
             raise ValueError("Lafa `flow_config.two_time` needs `distill_second_time_bias`.")
-        # TODO(lafa-authors): the original also supports a block-causal clean half (`block_causal`), a causal noisy
+        # The original also supports a block-causal clean half (`block_causal`), a causal noisy
         # block (`noisy_causal`), a denoising target shifted by one (`logit_shift`) and the self-conditioning modes
         # concat, simple, mlp and scale. No preset at that commit turns them on, and scripts/export_hf.py exports
         # only residual self-conditioning. Reject them until the large-flow-lms authors confirm whether NeMo has to

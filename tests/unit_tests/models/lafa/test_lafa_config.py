@@ -345,6 +345,11 @@ def test_values_outside_a_field_choice_are_rejected(changes, field):
         LafaConfig(**_with(**changes))
 
 
+@pytest.mark.parametrize("value", ["model", "float32"])
+def test_both_rotary_buffer_dtypes_are_accepted(value):
+    assert LafaConfig(**_with(rotary_buffer_dtype=value)).rotary_buffer_dtype == value
+
+
 def test_invalid_checkpoint_config_is_rejected_on_load(tmp_path):
     path = _checkpoint(tmp_path, _with(flow={"bd_size": 0}))
 
