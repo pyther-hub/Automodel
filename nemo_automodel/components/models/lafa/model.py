@@ -91,7 +91,7 @@ class LafaModel(nn.Module):
         super().__init__()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
         layers: list[LafaDecoderLayer | LafaQwen3DecoderLayer]
-        if isinstance(config, Qwen3Config):
+        if config.model_type == "qwen3":
             layers = [LafaQwen3DecoderLayer(config, index, backend) for index in range(config.num_hidden_layers)]
         else:
             layers = [LafaDecoderLayer(config, index, backend) for index in range(config.num_hidden_layers)]
